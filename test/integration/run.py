@@ -440,6 +440,18 @@ def ensure_offline_fixtures(fixtures_dir: pathlib.Path) -> None:
         if proc.returncode != 0:
             raise RuntimeError(f"forecast.py fixture generation failed:\n{proc.stderr or proc.stdout}")
 
+    layouts_script = REPO_ROOT / "test" / "fixtures" / "layouts.py"
+    if layouts_script.is_file():
+        proc = subprocess.run(
+            [sys.executable, str(layouts_script), "--output-dir", str(fixtures_dir / "layouts"), "--verify"],
+            cwd=str(REPO_ROOT),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"layouts.py fixture generation failed:\n{proc.stderr or proc.stdout}")
+
 
 def run_python_suite(
     name: str,

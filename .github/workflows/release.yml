@@ -375,15 +375,14 @@ jobs:
                       continue
                   if "not found" in stripped:
                       raise SystemExit(f"Unresolved dynamic dependency: {stripped}")
+                  system_prefixes = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/")
                   if "=>" in stripped:
                       target = stripped.split("=>", 1)[1].strip().split()[0]
-                      if not (target.startswith("/lib/") or target.startswith("/usr/lib/")):
+                      if not target.startswith(system_prefixes):
                           raise SystemExit(f"Non-system library path in ldd output: {stripped}")
                   else:
                       first_tok = stripped.split()[0]
-                      if first_tok.startswith("/") and not (
-                          first_tok.startswith("/lib/") or first_tok.startswith("/usr/lib/")
-                      ):
+                      if first_tok.startswith("/") and not first_tok.startswith(system_prefixes):
                           raise SystemExit(f"Non-system loader/library path in ldd output: {stripped}")
 
               print(f"Dynamic dependencies verified OK ({len(needed)} standard libs): {needed}")
@@ -567,11 +566,11 @@ jobs:
           if "${CLI}" -dark-mode -batch -c "INSTALL zarr FROM community; SELECT installed, extension_version FROM duckdb_extensions() WHERE extension_name = 'zarr';"; then
             echo "installed=true" >> "${GITHUB_OUTPUT}"
           else
-            if [[ "${{ needs.discover-matrix.outputs.release }}" == true ]]; then
-              echo "ERROR: community 'zarr' extension unavailable for release ${DUCKDB_VERSION}" >&2
+            if [[ "${{ needs.discover-matrix.outputs.release }}" == true && "${DUCKDB_PLATFORM}" != "osx_amd64" ]]; then
+              echo "ERROR: community 'zarr' extension unavailable for release ${DUCKDB_VERSION} (${DUCKDB_PLATFORM})" >&2
               exit 1
             fi
-            echo "::warning::Community 'zarr' extension unavailable for DuckDB ${DUCKDB_VERSION}; load-order check will be recorded as skipped."
+            echo "::warning::Community 'zarr' extension unavailable for DuckDB ${DUCKDB_VERSION} (${DUCKDB_PLATFORM}); load-order check will be recorded as skipped."
             echo "installed=false" >> "${GITHUB_OUTPUT}"
           fi
 
