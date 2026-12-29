@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "extension_ci_tools": {
+    "repo": "https://github.com/duckdb/extension-ci-tools.git",
+    "branch": "v2.0-cyanoptera",
+    "commit": "e97b2bf7210a29f58546bbdce4e8ac169316377c",
+    "archive_url": "https://github.com/duckdb/extension-ci-tools/archive/e97b2bf7210a29f58546bbdce4e8ac169316377c.tar.gz",
+    "archive_sha256": "8cc594dd2bc9b2c56b91aa08274d4b1938c090821830e90a5b17c1f84ec7b32b"
+  },
+  "platforms": {
+    "linux_arm64": {
+      "duckdb_platform": "linux_arm64",
+      "os": "linux",
+      "arch": "arm64",
+      "rust_target": "aarch64-unknown-linux-gnu",
+      "target_triple": "aarch64-unknown-linux-gnu",
+      "cli_asset": "duckdb-cli-linux-arm64.tar.gz"
+    },
+    "linux_amd64": {
+      "duckdb_platform": "linux_amd64",
+      "os": "linux",
+      "arch": "amd64",
+      "rust_target": "x86_64-unknown-linux-gnu",
+      "target_triple": "x86_64-unknown-linux-gnu",
+      "cli_asset": "duckdb-cli-linux-amd64.tar.gz"
+    },
+    "osx_arm64": {
+      "duckdb_platform": "osx_arm64",
+      "os": "darwin",
+      "arch": "arm64",
+      "rust_target": "aarch64-apple-darwin",
+      "target_triple": "aarch64-apple-darwin",
+      "cli_asset": "duckdb-cli-osx-arm64.tar.gz"
+    },
+    "osx_amd64": {
+      "duckdb_platform": "osx_amd64",
+      "os": "darwin",
+      "arch": "amd64",
+      "rust_target": "x86_64-apple-darwin",
+      "target_triple": "x86_64-apple-darwin",
+      "cli_asset": "duckdb-cli-osx-amd64.tar.gz"
+    }
+  },
+  "runtimes": {
+    "2.0.0": {
+      "version": "2.0.0",
+      "tag": "v2.0.0",
+      "version_directory": "v2.0.0",
+      "lane": "min",
+      "source_commit": "d54cbbe3df17e8e5ce68312f483b4155836112aa",
+      "source_archive_url": "https://github.com/duckdb/duckdb/archive/d54cbbe3df17e8e5ce68312f483b4155836112aa.tar.gz",
+      "source_archive_sha256": "93e3d1f9c84b6ec3493237d21565c01c2c19b9862e54e5552d3d7999ccc3bbb4",
+      "abi": {
+        "type": "CPP",
+        "extension_version_footer": "v2.0.0",
+        "entry_point": "zarrzuela_duckdb_cpp_init"
+      },
+      "platforms": {
+        "linux_arm64": {
+          "duckdb_platform": "linux_arm64",
+          "rust_target": "aarch64-unknown-linux-gnu",
+          "target_triple": "aarch64-unknown-linux-gnu",
+          "cli_asset": "duckdb-cli-linux-arm64.tar.gz",
+          "cli_archive_url": "https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-arm64.tar.gz",
+          "cli_archive_sha256": "859e1875d2a9515fbb4bf8871061437a14af82320da68c753f094c4b776348fe"
+        },
+        "linux_amd64": {
+          "duckdb_platform": "linux_amd64",
+          "rust_target": "x86_64-unknown-linux-gnu",
+          "target_triple": "x86_64-unknown-linux-gnu",
+          "cli_asset": "duckdb-cli-linux-amd64.tar.gz",
+          "cli_archive_url": "https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz",
+          "cli_archive_sha256": "c6507206baf7793c6013dbd82368469a45f20dc0e17a6f92f204602f652ed2bc"
+        },
+        "osx_arm64": {
+          "duckdb_platform": "osx_arm64",
+          "rust_target": "aarch64-apple-darwin",
+          "target_triple": "aarch64-apple-darwin",
+          "cli_asset": "duckdb-cli-osx-arm64.tar.gz",
+          "cli_archive_url": "https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-osx-arm64.tar.gz",
+          "cli_archive_sha256": "188a36fe8883ef52e69165a0cbb6031ef679c8e6c448a1ce22951964149b7f96"
+        },
+        "osx_amd64": {
+          "duckdb_platform": "osx_amd64",
+          "rust_target": "x86_64-apple-darwin",
+          "target_triple": "x86_64-apple-darwin",
+          "cli_asset": "duckdb-cli-osx-amd64.tar.gz",
+          "cli_archive_url": "https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-osx-amd64.tar.gz",
+          "cli_archive_sha256": "fbc7013ba09d117396dabf16783281c2add47fc01cdac4855464a03526dc96ee"
+        }
+      }
+    },
+    "2.0.1": {
+      "version": "2.0.1",
+      "tag": "v2.0.1",
+      "version_directory": "v2.0.1",
+      "lane": "latest",
+      "source_commit": "8d78114e90a53823803660bf821f6073ac87da8c",
+      "source_archive_url": "https://github.com/duckdb/duckdb/archive/8d78114e90a53823803660bf821f6073ac87da8c.tar.gz",
+      "source_archive_sha256": "09b5c7757b41427da38f001d80fb51726deffe9367cff92ac92210d8bbeb7dbe",
+      "abi": {
+        "type": "CPP",
+        "extension_version_footer": "v2.0.1",
+        "entry_point": "zarrzuela_duckdb_cpp_init"
+      },
+      "platforms": {
+        "linux_arm64": {
+          "duckdb_platform": "linux_arm64",
+          "rust_target": "aarch64-unknown-linux-gnu",
+          "target_triple": "aarch64-unknown-linux-gnu",
+          "cli_asset": "duckdb-cli-linux-arm64.tar.gz",
+          "cli_archive_url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-arm64.tar.gz",
+          "cli_archive_sha256": "84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7"
+        },
+        "linux_amd64": {
+          "duckdb_platform": "linux_amd64",
+          "rust_target": "x86_64-unknown-linux-gnu",
+          "target_triple": "x86_64-unknown-linux-gnu",
+          "cli_asset": "duckdb-cli-linux-amd64.tar.gz",
+          "cli_archive_url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz",
+          "cli_archive_sha256": "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
+        },
+        "osx_arm64": {
+          "duckdb_platform": "osx_arm64",
+          "rust_target": "aarch64-apple-darwin",
+          "target_triple": "aarch64-apple-darwin",
+          "cli_asset": "duckdb-cli-osx-arm64.tar.gz",
+          "cli_archive_url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-osx-arm64.tar.gz",
+          "cli_archive_sha256": "7809dc1ea9215db53f76bdd539e38186c2310b6a3b5800581bf65876048556aa"
+        },
+        "osx_amd64": {
+          "duckdb_platform": "osx_amd64",
+          "rust_target": "x86_64-apple-darwin",
+          "target_triple": "x86_64-apple-darwin",
+          "cli_asset": "duckdb-cli-osx-amd64.tar.gz",
+          "cli_archive_url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-osx-amd64.tar.gz",
+          "cli_archive_sha256": "f63131b6e1e69ded1a55e0b96f2f1d77658e4cf5b666346487c927820a4d53c5"
+        }
+      }
+    }
+  }
+}
