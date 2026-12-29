@@ -652,12 +652,14 @@ jobs:
           PY
 
       # Transfer only the exact tested binary across the matrix barrier.
-      - name: Cache verified binary for this workflow attempt
+      # Keyed by run_id (not run_attempt) so re-running only a failed matrix cell
+      # still lets `package` restore every previously verified binary for the same commit.
+      - name: Cache verified binary for this workflow run
         if: needs.discover-matrix.outputs.release == 'true'
         uses: actions/cache/save@v4
         with: &verified_binary
           path: build/${{ matrix.duckdb_version }}/zarrzuela.duckdb_extension
-          key: verified-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.duckdb_version }}-${{ matrix.duckdb_platform }}
+          key: verified-${{ github.run_id }}-${{ matrix.duckdb_version }}-${{ matrix.duckdb_platform }}
 
   package:
     needs: [discover-matrix, build-and-verify]

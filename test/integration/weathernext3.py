@@ -551,9 +551,23 @@ def _report(proc: subprocess.Popen[bytes], bridge: bool) -> tuple[cp.CacheEviden
 def _attempt(cli: pathlib.Path, extension: pathlib.Path, sql: str, truth: Truth,
              record: dict[str, Any], *, bridge: bool, warmup: str | None = None, box: bool = False) -> None:
     cmd = [str(cli), "-no-agent", "-dark-mode", "-batch", "-unsigned", "-json", "-no-init", ":memory:"]
+    stderr_lines: list[str] = []
+    timed_out = threading.Event()
     with subprocess.Popen(cmd, cwd=REPO_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as proc:
-        watchdog = threading.Timer(180, proc.kill)
+                          stderr=subprocess.PIPE) as proc:
+        def _drain_stderr() -> None:
+            assert proc.stderr is not None
+            for raw_line in proc.stderr:
+                if len(stderr_lines) < 20:
+                    stderr_lines.append(raw_line.decode("utf-8", errors="replace").rstrip())
+
+        def _timeout_kill() -> None:
+            timed_out.set()
+            proc.kill()
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+        watchdog = threading.Timer(180, _timeout_kill)
         watchdog.start()
         try:
             _query(proc, f".bail off\nLOAD {cp.sql_quote(extension)};")
@@ -575,10 +589,20 @@ def _attempt(cli: pathlib.Path, extension: pathlib.Path, sql: str, truth: Truth,
                 cp.assert_cold_run(timed)
             proc.stdin.close()
             rc = proc.wait(timeout=10)
+        except cp.CacheProtocolViolation as exc:
+            watchdog.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            exit_rc = proc.wait(timeout=5)
+            stderr_thread.join(timeout=2)
+            tail = " | ".join(line for line in stderr_lines if line)[-240:]
+            extra = f" (timeout={timed_out.is_set()}, rc={exit_rc}" + (f", stderr={tail}" if tail else "") + ")"
+            raise cp.CacheProtocolViolation(f"{exc}{extra}") from exc
         finally:
             watchdog.cancel()
             if proc.poll() is None:
                 proc.kill()
+            stderr_thread.join(timeout=2)
     record["exit_code"] = rc
     if timed.status == "complete" and (rc or not timed.measurement_wire_bytes):
         raise cp.CacheProtocolViolation("Complete cold-data report inconsistent with CLI exit or measurement bytes")
