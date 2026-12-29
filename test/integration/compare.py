@@ -300,11 +300,16 @@ def run_duckdb_with_rss(
     timeout: int = 120,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str, float, int | None]:
-    """Run SQL in a fresh DuckDB CLI process, measuring exact per-process peak RSS via `/usr/bin/time -v` if available, else wait4."""
+    """Run SQL in a fresh DuckDB CLI process, measuring exact per-process peak RSS via GNU or BSD `/usr/bin/time`."""
     time_bin = pathlib.Path("/usr/bin/time")
-    if time_bin.is_file() and os.access(time_bin, os.X_OK):
+    is_darwin = sys.platform == "darwin"
+    is_linux = sys.platform.startswith("linux")
+    if (is_linux or is_darwin) and time_bin.is_file() and os.access(time_bin, os.X_OK):
         marker = "__ZARRZUELA_MAXRSS_KB__"
-        cmd = [str(time_bin), "-f", f"{marker}:%M", str(cli), "-no-agent", "-dark-mode", "-batch"]
+        if is_darwin:
+            cmd = [str(time_bin), "-l", str(cli), "-no-agent", "-dark-mode", "-batch"]
+        else:
+            cmd = [str(time_bin), "-f", f"{marker}:%M", str(cli), "-no-agent", "-dark-mode", "-batch"]
         if unsigned:
             cmd.append("-unsigned")
         if json_output:
@@ -326,8 +331,19 @@ def run_duckdb_with_rss(
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         rss_bytes: int | None = None
         clean_err_lines: list[str] = []
+        in_bsd_rusage = False
         for line in (proc.stderr or "").splitlines():
-            if line.startswith(f"{marker}:"):
+            if is_darwin:
+                if not in_bsd_rusage and re.match(r"^\s*\d+\.\d+\s+real\s+\d+\.\d+\s+user\s+\d+\.\d+\s+sys\s*$", line):
+                    in_bsd_rusage = True
+                    continue
+                if in_bsd_rusage:
+                    m = re.match(r"^\s*(\d+)\s+maximum resident set size\s*$", line)
+                    if m:
+                        rss_bytes = int(m.group(1))
+                    continue
+                clean_err_lines.append(line)
+            elif line.startswith(f"{marker}:"):
                 val = line.split(":", 1)[1].strip()
                 if val.isdigit():
                     rss_bytes = int(val) * 1024
