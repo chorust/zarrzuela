@@ -1,0 +1,18 @@
+# DuckDB host and Rust scan contract
+
+The C++ extension exports `zarrzuela_duckdb_cpp_init` and owns DuckDB handles, result vectors and connection state. A versioned private C ABI links to a Rust static library built in the same job. Validate ABI revision, structure sizes, buffer lengths, nullability and integer conversions on both sides. No exception or panic crosses the boundary. Return owned, sanitized error records with a matching release operation.
+
+| Operation | Ownership and result |
+| --- | --- |
+| Bind | Check host external access for the resolved path or origin before any I/O. Decode typed constants. Rust copies retained inputs into an immutable descriptor and returns column names and types. Reject incompatible candidate schemas. No measurement reads. Capture pre-bind residency and retain accounting for bind lookups. For replay validate manifest scope and use recorded schema versions from the first metadata read. |
+| Start | Recheck executing connection permissions, including allowed paths and disabled filesystems. If a custom store cannot honor effective restrictions, deny access. Recheck principal, versions, publication and schema. Create one execution with its projection, cancellation token and report ID. A prepared handle can start many independent scans. Reject a replay projection mismatch before fetching measurements. Bind a fresh access epoch and frozen cost profile to the execution. For prepared reuse distinguish retained bind evidence from new cache hits. |
+| Next | One DuckDB consumer per scan initially. Rust workers fetch and decode concurrently into a bounded queue. Return pending, a borrowed batch, exhausted or an explicit error. Wait at most 50 ms per poll. Pending is never exposed as an empty DuckDB chunk. |
+| Release batch | The host copies projected fixed-width spans and validity into host-owned vectors, preserving types and nulls. Limit rows to the current vector capacity. Return the lease exactly once before the next batch or close. Keep any unfinished decode unit for the next call. |
+| Cancel | Interrupt checks run during metadata waits as well as reads. Atomically close request admission, cancel queued retries, notify waiters and prevent additional dispatch. Retain permits for blocking calls already in flight until they return. Cancel is idempotent and may race with next. |
+| Close | Single owner, after next returns. Release borrowed data, cancel unfinished work and detach only work whose resources remain owned by the bounded runtime. Finalize terminal accounting once settled. Close must never race an active next call. Destroying a connection drops its private reports. |
+
+Keep the runtime per database and reports per connection. Record object identities without tokens. For early LIMIT mark the scan stopped if unread work remains. A discovery, preview or reports call cannot replace scan telemetry. Never invoke the host's SQL engine from a worker. Handle query errors and early shutdown with the same cleanup path as explicit cancellation. A terminal report includes authorized version dependencies and cache evidence from bind through close. Never make a partial manifest replayable. Test-only control hooks cannot be required for release measurements.
+
+## Conformance
+
+Exercise nested lists and maps, zero-column projection, prepared statement permission changes, cancellation with blocked I/O, interrupt during a partially consumed unit, LIMIT, two simultaneous connections and a successful next query. Observe no dispatch after cancellation, no stale batch access, and zero outstanding leases after draining. Use a test-only transport for deterministic faults. Check the release binary exports no test controls.
