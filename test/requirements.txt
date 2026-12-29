@@ -1,0 +1,20 @@
+# Pinned test dependencies for Python 3.13 (Linux arm64)
+# Independent Zarr v2/v3 fixture generation, truth verification, and test harness
+numpy==2.5.5
+zarr==3.5.0
+# Independent GCS truth via zarr-python's FsspecStore and user ADC
+fsspec==2025.9.0
+gcsfs==2025.9.0
+numcodecs==0.18.0
+pytest==9.2.0
+
+# Transitive dependencies pinned for reproducibility
+donfig==0.8.1.post1
+google-crc32c==1.9.1
+iniconfig==2.3.1
+msgspec==0.23.0
+packaging==26.4
+pluggy==1.7.0
+pygments==2.21.1
+pyyaml==6.0.5
+typing-extensions==4.16.0

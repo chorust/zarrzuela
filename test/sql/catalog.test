@@ -1,0 +1,241 @@
+# name: test/sql/catalog.test
+# description: US2 offline STAC 1.1 catalog discovery, primary validation, and pinning SQLLogicTest (T022)
+# group: [zarrzuela]
+#
+# Runner convention (test/integration/run.py):
+#   - Run from repository root after generating US1 fixtures (`build/fixtures/grid.zarr`).
+#   - The runner opens a fresh in-memory DuckDB CLI matching the staged extension
+#     version with -unsigned and pre-loads the staged zarrzuela.duckdb_extension.
+#   - Must pass completely offline with zero remote requests.
+
+# ---------------------------------------------------------------------------
+# 1. Embedded bundled catalog discovery (offline, exact 2 data assets)
+# ---------------------------------------------------------------------------
+
+query TTTTTTTT
+SELECT collection_id,
+       title,
+       description,
+       asset_id,
+       href,
+       media_type,
+       access_description,
+       CASE WHEN json_valid(extent_json) THEN 'valid_json' ELSE 'invalid_json' END
+FROM zarrzuela_catalog()
+ORDER BY collection_id, asset_id;
+----
+era5	ARCO ERA5 hourly reanalysis	Google's global 0.25 degree analysis-ready ERA5 store. Check valid_time_stop and valid_time_stop_era5t separately for final and preliminary data.	arco-hourly	gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3	application/vnd+zarr	<REGEX>:.+	valid_json
+weathernext3	WeatherNext 3 forecast statistics	Canonical multi-initialization surface statistics. Access requires approval. Availability depends on the resolution group, initialization and published forecast horizon.	canonical-statistics	gs://weathernext_3_0_0_statistics/zarr/predictions.zarr	application/vnd+zarr	<REGEX>:.+	valid_json
+
+# Verify complete metadata, non-empty descriptions/access terms, and zero credential leaks
+query IIII
+SELECT count(*) AS asset_count,
+       sum(CASE WHEN length(trim(description)) > 0 AND length(trim(access_description)) > 0 THEN 1 ELSE 0 END) AS complete_rows,
+       sum(CASE WHEN lower(concat_ws(' ', collection_id, title, description, asset_id, href, media_type, access_description, extent_json))
+                     ~ '(client_secret|refresh_token|access_token|bearer |ya29\.|x-goog-signature|password)'
+                THEN 1 ELSE 0 END) AS secret_hits,
+       sum(CASE WHEN json_extract_string(extent_json, '$.spatial.bbox[0][0]') = '-180' THEN 1 ELSE 0 END) AS bbox_ok
+FROM zarrzuela_catalog();
+----
+2	2	0	2
+
+# Verify all 8 documented columns exist with VARCHAR type
+query TT
+SELECT column_name, column_type
+FROM (DESCRIBE SELECT * FROM zarrzuela_catalog())
+ORDER BY column_name;
+----
+access_description	VARCHAR
+asset_id	VARCHAR
+collection_id	VARCHAR
+description	VARCHAR
+extent_json	VARCHAR
+href	VARCHAR
+media_type	VARCHAR
+title	VARCHAR
+
+# ---------------------------------------------------------------------------
+# 2. Local override catalog with relative links, data-role filtering,
+#    and valid zarrzuela:primary_asset declaration
+# ---------------------------------------------------------------------------
+
+query TTTT
+SELECT collection_id,
+       asset_id,
+       CASE
+         WHEN ends_with(href, 'test/fixtures/catalogs/valid/synthetic/stores/grid_v3.zarr') THEN 'resolved_v3'
+         WHEN ends_with(href, 'test/fixtures/catalogs/valid/synthetic/stores/grid_v2.zarr') THEN 'resolved_v2'
+         ELSE href
+       END AS resolved_href,
+       media_type
+FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/valid/catalog.json')
+ORDER BY collection_id, asset_id;
+----
+synthetic	alternate-grid	resolved_v3	application/vnd+zarr
+synthetic	primary-grid	resolved_v2	application/vnd+zarr
+
+# Non-data role asset ('readme-doc', role='metadata') must not be listed as a data asset
+query I
+SELECT count(*)
+FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/valid/catalog.json')
+WHERE asset_id = 'readme-doc';
+----
+0
+
+# ---------------------------------------------------------------------------
+# 3. zarrzuela:primary_asset validation errors
+# ---------------------------------------------------------------------------
+
+# Duplicate zarrzuela:primary_asset JSON key in collection
+statement error
+SELECT * FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/primary_duplicate/catalog.json');
+----
+<REGEX>:(invalid_selection|corrupt_data|duplicate)
+
+# zarrzuela:primary_asset targeting a nonexistent asset
+statement error
+SELECT * FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/primary_nonexistent/catalog.json');
+----
+<REGEX>:(invalid_selection|corrupt_data|unknown_source|primary)
+
+# ---------------------------------------------------------------------------
+# 4. Duplicate IDs, remote traversal, path traversal, and credential-bearing hrefs
+# ---------------------------------------------------------------------------
+
+# Duplicate collection IDs within root
+statement error
+SELECT * FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/dup_collection_id/catalog.json');
+----
+<REGEX>:(invalid_selection|corrupt_data|duplicate)
+
+# Duplicate asset IDs within a collection (duplicate JSON key)
+statement error
+SELECT * FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/dup_asset_id/catalog.json');
+----
+<REGEX>:(invalid_selection|corrupt_data|duplicate)
+
+# Forbidden remote catalog traversal (https:// child link)
+statement error
+SELECT * FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/remote_child/catalog.json');
+----
+<REGEX>:(invalid_selection|access_denied|remote)
+
+# Forbidden parent-directory traversal (../ child link)
+statement error
+SELECT * FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/traversal_child/catalog.json');
+----
+<REGEX>:(invalid_selection|access_denied|traversal)
+
+# Credential-bearing asset href rejected without exposing secrets
+statement error
+SELECT * FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/credential_href/catalog.json');
+----
+<REGEX>:(access_denied|invalid_selection)
+
+# ---------------------------------------------------------------------------
+# 5. Case-sensitive IDs, unknown targets, and direct URI pinning rules
+# ---------------------------------------------------------------------------
+
+# Direct local store path works independently of catalog
+query I
+SELECT count(*)
+FROM zarrzuela_scan(
+    'build/fixtures/grid.zarr',
+    'temperature',
+    slices := MAP {'time': [0, 1], 'lat': [3, 5], 'lon': [4, 7]}
+);
+----
+6
+
+# Supplying asset := ... on a direct store path (non-collection mode) is rejected
+statement error
+SELECT *
+FROM zarrzuela_scan(
+    'build/fixtures/grid.zarr',
+    'temperature',
+    asset := 'arco-hourly',
+    slices := MAP {'time': [0, 1], 'lat': [3, 5], 'lon': [4, 7]}
+);
+----
+invalid_selection
+
+# Supplying catalog := ... on a direct store path is rejected
+statement error
+SELECT *
+FROM zarrzuela_scan(
+    'build/fixtures/grid.zarr',
+    'temperature',
+    catalog := 'test/fixtures/catalogs/valid/catalog.json',
+    slices := MAP {'time': [0, 1], 'lat': [3, 5], 'lon': [4, 7]}
+);
+----
+invalid_selection
+
+# Collection IDs are case-sensitive ('ERA5' != 'era5')
+statement error
+SELECT *
+FROM zarrzuela_scan(
+    'collection:ERA5',
+    '2m_temperature',
+    time_range := ['2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z'],
+    locations := [[108.9, 34.3]]
+);
+----
+unknown_source
+
+# Asset IDs are case-sensitive ('ARCO-HOURLY' != 'arco-hourly')
+statement error
+SELECT *
+FROM zarrzuela_scan(
+    'collection:era5',
+    '2m_temperature',
+    asset := 'ARCO-HOURLY',
+    time_range := ['2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z'],
+    locations := [[108.9, 34.3]]
+);
+----
+unknown_source
+
+# Unknown collection ID
+statement error
+SELECT *
+FROM zarrzuela_scan(
+    'collection:no-such-collection',
+    'temperature',
+    slices := MAP {'time': [0, 1]}
+);
+----
+unknown_source
+
+# Unknown pinned asset ID inside a valid collection
+statement error
+SELECT *
+FROM zarrzuela_scan(
+    'collection:era5',
+    '2m_temperature',
+    asset := 'no-such-asset',
+    time_range := ['2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z'],
+    locations := [[108.9, 34.3]]
+);
+----
+unknown_source
+
+# ---------------------------------------------------------------------------
+# 6. Host external-access enforcement for external local catalog overrides
+#    (must remain last: DuckDB does not allow re-enabling external access)
+# ---------------------------------------------------------------------------
+
+statement ok
+SET enable_external_access = false;
+
+# Embedded default catalog still works with external access disabled (zero host/network I/O)
+query I
+SELECT count(*) FROM zarrzuela_catalog();
+----
+2
+
+# Reading an external local catalog file is denied when external access is disabled
+statement error
+SELECT * FROM zarrzuela_catalog(catalog := 'test/fixtures/catalogs/valid/catalog.json');
+----
+access_denied

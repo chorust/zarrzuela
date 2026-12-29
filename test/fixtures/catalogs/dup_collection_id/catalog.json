@@ -1,0 +1,11 @@
+{
+  "stac_version": "1.1.0",
+  "type": "Catalog",
+  "id": "dup-col",
+  "description": "Catalog with duplicate collection IDs.",
+  "links": [
+    {"rel": "root", "href": "./catalog.json", "type": "application/json"},
+    {"rel": "child", "href": "./col_a/collection.json", "type": "application/json"},
+    {"rel": "child", "href": "./col_b/collection.json", "type": "application/json"}
+  ]
+}

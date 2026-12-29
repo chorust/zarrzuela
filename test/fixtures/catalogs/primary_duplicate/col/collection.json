@@ -1,0 +1,29 @@
+{
+  "stac_version": "1.1.0",
+  "type": "Collection",
+  "id": "dup-primary",
+  "title": "Duplicate primary key",
+  "description": "Invalid collection declaring zarrzuela:primary_asset twice.",
+  "license": "Apache-2.0",
+  "zarrzuela:primary_asset": "asset-a",
+  "zarrzuela:primary_asset": "asset-b",
+  "extent": {
+    "spatial": {"bbox": [[-180, -90, 180, 90]]},
+    "temporal": {"interval": [["2026-01-01T00:00:00Z", null]]}
+  },
+  "links": [
+    {"rel": "root", "href": "../catalog.json", "type": "application/json"}
+  ],
+  "assets": {
+    "asset-a": {
+      "href": "./a.zarr",
+      "type": "application/vnd+zarr",
+      "roles": ["data"]
+    },
+    "asset-b": {
+      "href": "./b.zarr",
+      "type": "application/vnd+zarr",
+      "roles": ["data"]
+    }
+  }
+}

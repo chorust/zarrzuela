@@ -1,0 +1,10 @@
+{
+  "stac_version": "1.1.0",
+  "type": "Catalog",
+  "id": "primary-dup",
+  "description": "Catalog with duplicate zarrzuela:primary_asset key.",
+  "links": [
+    {"rel": "root", "href": "./catalog.json", "type": "application/json"},
+    {"rel": "child", "href": "./col/collection.json", "type": "application/json"}
+  ]
+}

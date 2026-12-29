@@ -1,0 +1,19 @@
+{
+  "stac_version": "1.1.0",
+  "type": "Collection",
+  "id": "dup-assets",
+  "title": "Duplicate asset key",
+  "description": "Invalid collection with duplicate JSON key in assets.",
+  "license": "Apache-2.0",
+  "extent": {
+    "spatial": {"bbox": [[-180, -90, 180, 90]]},
+    "temporal": {"interval": [["2026-01-01T00:00:00Z", null]]}
+  },
+  "links": [
+    {"rel": "root", "href": "../catalog.json", "type": "application/json"}
+  ],
+  "assets": {
+    "shared-asset": {"href": "./a.zarr", "type": "application/vnd+zarr", "roles": ["data"]},
+    "shared-asset": {"href": "./b.zarr", "type": "application/vnd+zarr", "roles": ["data"]}
+  }
+}

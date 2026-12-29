@@ -1,0 +1,10 @@
+{
+  "stac_version": "1.1.0",
+  "type": "Catalog",
+  "id": "dup-asset",
+  "description": "Catalog with duplicate asset IDs inside one collection.",
+  "links": [
+    {"rel": "root", "href": "./catalog.json", "type": "application/json"},
+    {"rel": "child", "href": "./col/collection.json", "type": "application/json"}
+  ]
+}
