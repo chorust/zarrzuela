@@ -1,0 +1,884 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      duckdb_version:
+        description: "Optional DuckDB version filter (e.g. 2.0.0 or 2.0.1); empty builds all manifest entries"
+        required: false
+        default: ""
+        type: string
+      run_online_gates:
+        description: "Run both live gates and package all versions (main or v* tags only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  discover-matrix:
+    name: Discover pinned runtime matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      rust_channel: ${{ steps.resolve.outputs.rust_channel }}
+      rust_components: ${{ steps.resolve.outputs.rust_components }}
+      extension_version: ${{ steps.resolve.outputs.extension_version }}
+      entry_count: ${{ steps.resolve.outputs.entry_count }}
+      release: ${{ steps.resolve.outputs.release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve matrix from duckdb-runtimes.json and rust-toolchain.toml
+        id: resolve
+        shell: bash
+        env:
+          VERSION_FILTER: ${{ inputs.duckdb_version || '' }}
+          RELEASE: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.run_online_gates) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          repo = pathlib.Path(".")
+          manifest = json.loads((repo / "scripts" / "duckdb-runtimes.json").read_text(encoding="utf-8"))
+          if manifest.get("schema_version") != 1:
+              raise SystemExit(f"Unsupported duckdb-runtimes.json schema_version: {manifest.get('schema_version')!r}")
+
+          toolchain = tomllib.loads((repo / "rust-toolchain.toml").read_text(encoding="utf-8")).get("toolchain", {})
+          rust_channel = toolchain.get("channel")
+          rust_components = ",".join(toolchain.get("components", []))
+          if not rust_channel:
+              raise SystemExit("Missing toolchain.channel in rust-toolchain.toml")
+
+          ext_cfg = (repo / "extension_config.cmake").read_text(encoding="utf-8")
+          m = re.search(r'EXTENSION_VERSION\s+"([^"]+)"', ext_cfg)
+          if not m:
+              raise SystemExit("Could not parse EXTENSION_VERSION from extension_config.cmake")
+          extension_version = m.group(1)
+
+          runner_map = {
+              "linux_arm64": "ubuntu-24.04-arm",
+              "linux_amd64": "ubuntu-24.04",
+              "osx_arm64": "macos-15",
+              "osx_amd64": "macos-15-intel",
+          }
+
+          version_filter = os.environ.get("VERSION_FILTER", "").strip().lstrip("v")
+          release = os.environ["RELEASE"] == "true"
+          if release and version_filter:
+              raise SystemExit("Release requires the complete DuckDB matrix. Clear the version filter.")
+          if release and not (os.environ["GITHUB_REF"] == "refs/heads/main" or os.environ["GITHUB_REF"].startswith("refs/tags/v")):
+              raise SystemExit("Live release gates require main or a v* tag")
+          include = []
+          for version, rt in sorted(manifest.get("runtimes", {}).items()):
+              if version_filter and version != version_filter:
+                  continue
+              abi = rt.get("abi", {})
+              if abi.get("type") != "CPP":
+                  raise SystemExit(f"Runtime {version} must declare abi.type == 'CPP', got {abi.get('type')!r}")
+              footer_ver = abi.get("extension_version_footer")
+              entry_point = abi.get("entry_point")
+              if not footer_ver or not entry_point:
+                  raise SystemExit(f"Runtime {version} missing abi.extension_version_footer or abi.entry_point")
+
+              for plat_key, plat_info in sorted(rt.get("platforms", {}).items()):
+                  runner = runner_map.get(plat_key)
+                  if runner is None:
+                      raise SystemExit(f"No GitHub runner mapping for platform {plat_key!r} (runtime {version})")
+                  include.append(
+                      {
+                          "duckdb_version": version,
+                          "duckdb_tag": rt["tag"],
+                          "lane": rt.get("lane", "patch"),
+                          "source_commit": rt["source_commit"],
+                          "duckdb_platform": plat_key,
+                          "rust_target": plat_info["rust_target"],
+                          "target_triple": plat_info["target_triple"],
+                          "abi_type": abi["type"],
+                          "abi_footer_version": footer_ver,
+                          "entry_point": entry_point,
+                          "runner": runner,
+                      }
+                  )
+
+          if not include:
+              raise SystemExit(
+                  f"Empty build matrix (filter={version_filter!r}); check scripts/duckdb-runtimes.json"
+              )
+
+          if release:
+              required = {(version, platform) for version in ("2.0.0", "2.0.1") for platform in runner_map}
+              missing = required - {(item["duckdb_version"], item["duckdb_platform"]) for item in include}
+              if missing:
+                  raise SystemExit(f"Incomplete release matrix, missing {sorted(missing)}")
+          matrix_json = json.dumps({"include": include}, separators=(",", ":"))
+          github_output = os.environ["GITHUB_OUTPUT"]
+          with open(github_output, "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={matrix_json}\n")
+              fh.write(f"rust_channel={rust_channel}\n")
+              fh.write(f"rust_components={rust_components}\n")
+              fh.write(f"extension_version={extension_version}\n")
+              fh.write(f"entry_count={len(include)}\n")
+              fh.write(f"release={os.environ['RELEASE']}\n")
+
+          print(f"Resolved {len(include)} matrix target(s) for extension v{extension_version} (Rust {rust_channel}):")
+          for item in include:
+              print(f"  - DuckDB {item['duckdb_version']} ({item['duckdb_platform']}, {item['runner']})")
+          PY
+
+  build-and-verify:
+    name: Build & verify DuckDB ${{ matrix.duckdb_version }} (${{ matrix.duckdb_platform }})
+    needs: discover-matrix
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover-matrix.outputs.matrix) }}
+    env: &target_env
+      DUCKDB_VERSION: ${{ matrix.duckdb_version }}
+      DUCKDB_TAG: ${{ matrix.duckdb_tag }}
+      DUCKDB_PLATFORM: ${{ matrix.duckdb_platform }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      TARGET_TRIPLE: ${{ matrix.target_triple }}
+      ABI_TYPE: ${{ matrix.abi_type }}
+      ABI_FOOTER_VERSION: ${{ matrix.abi_footer_version }}
+      ENTRY_POINT: ${{ matrix.entry_point }}
+      EXTENSION_VERSION: ${{ needs.discover-matrix.outputs.extension_version }}
+      RUST_CHANNEL: ${{ needs.discover-matrix.outputs.rust_channel }}
+      SOURCE_COMMIT: ${{ matrix.source_commit }}
+      LANE: ${{ matrix.lane }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build and ELF inspection tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            build-essential \
+            cmake \
+            coreutils \
+            curl \
+            pkg-config \
+            python3 \
+            python3-venv
+
+      - name: Ensure native build tools on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null || brew install cmake
+
+      - name: Install pinned Rust toolchain from rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.discover-matrix.outputs.rust_channel }}
+          targets: ${{ matrix.rust_target }}
+          components: ${{ needs.discover-matrix.outputs.rust_components }}
+
+      - name: Verify pinned Rust toolchain and portable compiler flags
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTC_VER="$(rustc --version)"
+          echo "rustc: ${RUSTC_VER}"
+          echo "${RUSTC_VER}" | grep -qF "rustc ${RUST_CHANNEL} " || {
+            echo "ERROR: expected Rust ${RUST_CHANNEL}, got ${RUSTC_VER}" >&2
+            exit 1
+          }
+          for var in RUSTFLAGS CFLAGS CXXFLAGS; do
+            val="${!var:-}"
+            if [[ "${val}" == *"target-cpu=native"* || "${val}" == *"march=native"* || "${val}" == *"mcpu=native"* ]]; then
+              echo "ERROR: ${var} contains disallowed native CPU tuning: ${val}" >&2
+              exit 1
+            fi
+          done
+          cargo metadata --locked --format-version 1 >/dev/null
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ matrix.rust_target }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ matrix.rust_target }}-
+
+      - name: Cache pinned DuckDB downloads
+        uses: actions/cache@v4
+        with:
+          path: build/cache
+          key: duckdb-cache-${{ matrix.duckdb_version }}-${{ matrix.duckdb_platform }}-${{ hashFiles('scripts/duckdb-runtimes.json') }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Python test environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r test/requirements.txt
+
+      - name: Prepare and verify pinned DuckDB runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare-runtime.py \
+            --version "${DUCKDB_VERSION}" \
+            --platform "${DUCKDB_PLATFORM}" \
+            --json
+
+      - name: Build release extension (locked, portable, no test-controls)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make release DUCKDB_VERSION="${DUCKDB_VERSION}"
+          git diff --exit-code Cargo.lock
+          test -f "build/${DUCKDB_VERSION}/zarrzuela.duckdb_extension"
+          test ! -e "build/test-controls/${DUCKDB_VERSION}/zarrzuela.duckdb_extension"
+
+      - name: Verify DuckDB CPP loader metadata footer
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          version = os.environ["DUCKDB_VERSION"]
+          ext_path = pathlib.Path(f"build/{version}/zarrzuela.duckdb_extension")
+          data = ext_path.read_bytes()
+          if len(data) < 512:
+              raise SystemExit(f"Extension binary too small for DuckDB footer: {len(data)} bytes")
+
+          footer = data[-512:]
+          fields = {
+              "reserved_0": footer[0:32].rstrip(b"\x00").decode("ascii", errors="strict"),
+              "reserved_1": footer[32:64].rstrip(b"\x00").decode("ascii", errors="strict"),
+              "reserved_2": footer[64:96].rstrip(b"\x00").decode("ascii", errors="strict"),
+              "abi_type": footer[96:128].rstrip(b"\x00").decode("ascii", errors="strict"),
+              "extension_version": footer[128:160].rstrip(b"\x00").decode("ascii", errors="strict"),
+              "duckdb_version": footer[160:192].rstrip(b"\x00").decode("ascii", errors="strict"),
+              "duckdb_platform": footer[192:224].rstrip(b"\x00").decode("ascii", errors="strict"),
+              "metadata_version": footer[224:256].rstrip(b"\x00").decode("ascii", errors="strict"),
+          }
+          print("Parsed DuckDB footer:", fields)
+
+          expected = {
+              "abi_type": os.environ["ABI_TYPE"],
+              "extension_version": os.environ["EXTENSION_VERSION"],
+              "duckdb_version": os.environ["ABI_FOOTER_VERSION"],
+              "duckdb_platform": os.environ["DUCKDB_PLATFORM"],
+              "metadata_version": "4",
+          }
+          for key, exp_val in expected.items():
+              if fields[key] != exp_val:
+                  raise SystemExit(
+                      f"Footer mismatch for {key}: expected {exp_val!r}, got {fields[key]!r}"
+                  )
+          print("DuckDB CPP loader metadata footer verified OK.")
+          PY
+
+      - name: Verify minimal dynamic dependencies
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+
+          version = os.environ["DUCKDB_VERSION"]
+          platform = os.environ["DUCKDB_PLATFORM"]
+          ext_path = pathlib.Path(f"build/{version}/zarrzuela.duckdb_extension")
+          env = {**os.environ, "LC_ALL": "C"}
+
+          if platform.startswith("linux_"):
+              dyn = subprocess.run(
+                  ["readelf", "-d", str(ext_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              ).stdout
+              print(dyn)
+
+              for line in dyn.splitlines():
+                  if "(RPATH)" in line or "(RUNPATH)" in line:
+                      raise SystemExit(f"Disallowed RPATH/RUNPATH entry in release binary: {line}")
+
+              needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn)
+              if not needed:
+                  raise SystemExit("No DT_NEEDED entries found; expected standard C/C++ runtime libs")
+
+              allowed_common = {
+                  "libc.so.6",
+                  "libm.so.6",
+                  "libstdc++.so.6",
+                  "libgcc_s.so.1",
+                  "libpthread.so.0",
+                  "libdl.so.2",
+                  "librt.so.1",
+              }
+              loader_by_platform = {
+                  "linux_arm64": "ld-linux-aarch64.so.1",
+                  "linux_amd64": "ld-linux-x86-64.so.2",
+              }
+              allowed = allowed_common | {loader_by_platform[platform]}
+              unexpected = [lib for lib in needed if lib not in allowed]
+              if unexpected:
+                  raise SystemExit(
+                      f"Unexpected DT_NEEDED libraries in release binary ({platform}): {unexpected}"
+                  )
+
+              ldd_out = subprocess.run(
+                  ["ldd", str(ext_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              ).stdout
+              print(ldd_out)
+
+              for line in ldd_out.splitlines():
+                  stripped = line.strip()
+                  if not stripped:
+                      continue
+                  if "not found" in stripped:
+                      raise SystemExit(f"Unresolved dynamic dependency: {stripped}")
+                  if "=>" in stripped:
+                      target = stripped.split("=>", 1)[1].strip().split()[0]
+                      if not (target.startswith("/lib/") or target.startswith("/usr/lib/")):
+                          raise SystemExit(f"Non-system library path in ldd output: {stripped}")
+                  else:
+                      first_tok = stripped.split()[0]
+                      if first_tok.startswith("/") and not (
+                          first_tok.startswith("/lib/") or first_tok.startswith("/usr/lib/")
+                      ):
+                          raise SystemExit(f"Non-system loader/library path in ldd output: {stripped}")
+
+              print(f"Dynamic dependencies verified OK ({len(needed)} standard libs): {needed}")
+          elif platform.startswith("osx_"):
+              load_cmds = subprocess.run(
+                  ["otool", "-l", str(ext_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              ).stdout
+              if "LC_RPATH" in load_cmds:
+                  raise SystemExit("Disallowed LC_RPATH entry in macOS release binary")
+
+              install_id_lines = subprocess.run(
+                  ["otool", "-D", str(ext_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              ).stdout.splitlines()
+              install_id = install_id_lines[1].strip() if len(install_id_lines) > 1 else ""
+
+              otool_out = subprocess.run(
+                  ["otool", "-L", str(ext_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              ).stdout
+              print(otool_out)
+
+              deps = []
+              for line in otool_out.splitlines()[1:]:
+                  stripped = line.strip()
+                  if not stripped:
+                      continue
+                  dep = stripped.split(" (", 1)[0].strip()
+                  if dep == install_id:
+                      continue
+                  if not (dep.startswith("/usr/lib/") or dep.startswith("/System/Library/Frameworks/")):
+                      raise SystemExit(f"Non-system dynamic dependency in macOS release binary: {dep}")
+                  deps.append(dep)
+              if not deps:
+                  raise SystemExit("No linked system libraries found in macOS release binary")
+              print(f"Dynamic dependencies verified OK ({len(deps)} system libs): {deps}")
+          else:
+              raise SystemExit(f"Unsupported platform for dependency verification: {platform}")
+          PY
+
+      - name: Verify exported entry point and absent test-control symbols
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+
+          version = os.environ["DUCKDB_VERSION"]
+          platform = os.environ["DUCKDB_PLATFORM"]
+          entry_point = os.environ["ENTRY_POINT"]
+          ext_path = pathlib.Path(f"build/{version}/zarrzuela.duckdb_extension")
+          cli_path = pathlib.Path(f"build/runtime/{version}/bin/duckdb")
+          env = {**os.environ, "LC_ALL": "C"}
+
+          if platform.startswith("linux_"):
+              nm_dyn = subprocess.run(
+                  ["nm", "-D", "--defined-only", str(ext_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              ).stdout
+              print("Dynamic defined symbols:\n" + nm_dyn)
+
+              entry_re = re.compile(rf"^[0-9a-fA-F]+\s+T\s+{re.escape(entry_point)}$", re.MULTILINE)
+              if not entry_re.search(nm_dyn):
+                  raise SystemExit(f"Required C++ entry point symbol {entry_point!r} not exported as global T")
+
+              readelf_dyn = subprocess.run(
+                  ["readelf", "--dyn-syms", "-W", str(ext_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              ).stdout
+              sym_re = re.compile(
+                  rf"\bFUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+{re.escape(entry_point)}\b"
+              )
+              if not sym_re.search(readelf_dyn):
+                  raise SystemExit(
+                      f"Entry point {entry_point!r} missing FUNC GLOBAL DEFAULT binding in .dynsym"
+                  )
+
+              nm_all = subprocess.run(
+                  ["nm", "--defined-only", str(ext_path)],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              )
+          elif platform.startswith("osx_"):
+              nm_dyn = subprocess.run(
+                  ["nm", "-gU", str(ext_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              ).stdout
+              print("External defined symbols:\n" + nm_dyn)
+
+              entry_re = re.compile(rf"^[0-9a-fA-F]+\s+T\s+_{re.escape(entry_point)}$", re.MULTILINE)
+              if not entry_re.search(nm_dyn):
+                  raise SystemExit(f"Required C++ entry point symbol _{entry_point!r} not exported as global T")
+
+              nm_all = subprocess.run(
+                  ["nm", "-U", str(ext_path)],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+              )
+          else:
+              raise SystemExit(f"Unsupported platform for symbol verification: {platform}")
+          forbidden_patterns = (
+              "zarrzuela_test_",
+              "test_controls",
+              "test_bridge",
+              "TestBridge",
+              "inject_fixed_snapshot",
+              "set_adc_endpoint",
+              "set_tokeninfo_endpoint",
+              "with_clock",
+              "set_base_url",
+          )
+          for label, content in (("dynsym", nm_dyn), ("symtab", nm_all.stdout or "")):
+              for pat in forbidden_patterns:
+                  if pat in content:
+                      raise SystemExit(
+                          f"Release binary {ext_path} contains forbidden test-control marker {pat!r} in {label}"
+                      )
+
+          # Verify SQL-level exports through DuckDB CLI
+          sql = (
+              f"LOAD '{ext_path.resolve()}';\n"
+              "SELECT DISTINCT function_name FROM duckdb_functions() "
+              "WHERE function_name LIKE 'zarrzuela%' ORDER BY 1;\n"
+          )
+          proc = subprocess.run(
+              [str(cli_path), "-dark-mode", "-batch", "-unsigned", "-json"],
+              input=sql,
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          funcs = {row["function_name"] for row in json.loads(proc.stdout.strip() or "[]")}
+          print("Exported SQL functions:", sorted(funcs))
+          leaked = sorted(f for f in funcs if f.startswith("zarrzuela_test_"))
+          if leaked:
+              raise SystemExit(f"Release binary exports forbidden SQL test controls: {leaked}")
+          expected_funcs = {
+              "zarrzuela_catalog",
+              "zarrzuela_scan",
+              "zarrzuela_plan",
+              "zarrzuela_reports",
+          }
+          missing = sorted(expected_funcs - funcs)
+          if missing:
+              raise SystemExit(f"Release binary missing expected SQL functions: {missing}")
+          print("Entry point and symbol hygiene verified OK.")
+          PY
+
+      - name: Install community zarr extension when available
+        id: community
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLI="build/runtime/${DUCKDB_VERSION}/bin/duckdb"
+          if "${CLI}" -dark-mode -batch -c "INSTALL zarr FROM community; SELECT installed, extension_version FROM duckdb_extensions() WHERE extension_name = 'zarr';"; then
+            echo "installed=true" >> "${GITHUB_OUTPUT}"
+          else
+            if [[ "${{ needs.discover-matrix.outputs.release }}" == true ]]; then
+              echo "ERROR: community 'zarr' extension unavailable for release ${DUCKDB_VERSION}" >&2
+              exit 1
+            fi
+            echo "::warning::Community 'zarr' extension unavailable for DuckDB ${DUCKDB_VERSION}; load-order check will be recorded as skipped."
+            echo "installed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Run offline test matrix and both extension load orders
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/reports
+          SKIP_FLAG=""
+          if [[ "${{ steps.community.outputs.installed }}" != "true" ]]; then
+            SKIP_FLAG="--skip-community-if-unavailable"
+          fi
+          .venv/bin/python test/integration/run.py \
+            --mode offline \
+            --duckdb-version "${DUCKDB_VERSION}" \
+            --verify-cli-only
+          .venv/bin/python test/integration/run.py \
+            --mode offline \
+            --duckdb-version "${DUCKDB_VERSION}" \
+            ${SKIP_FLAG} \
+            --json-report "build/reports/offline-${DUCKDB_VERSION}-${DUCKDB_PLATFORM}.json"
+          .venv/bin/python test/integration/host.py \
+            --duckdb-version "${DUCKDB_VERSION}" \
+            ${SKIP_FLAG} \
+            --json-report "build/reports/host-${DUCKDB_VERSION}-${DUCKDB_PLATFORM}.json"
+          .venv/bin/python test/integration/era5.py --mode offline --duckdb-version "$DUCKDB_VERSION"
+          .venv/bin/python test/integration/weathernext3.py --mode offline --duckdb-version "$DUCKDB_VERSION"
+          .venv/bin/python test/integration/cache_protocol.py --self-test
+          .venv/bin/python test/integration/compare.py \
+            --mode offline \
+            --duckdb-version "${DUCKDB_VERSION}" \
+            ${SKIP_FLAG} \
+            --json-report "build/reports/compare-${DUCKDB_VERSION}-${DUCKDB_PLATFORM}.json" \
+            --markdown-report "build/reports/compare-${DUCKDB_VERSION}-${DUCKDB_PLATFORM}.md"
+
+      - name: Upload offline verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-${{ matrix.duckdb_version }}-${{ matrix.duckdb_platform }}
+          path: build/reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Run public ERA5 SC-003 gate
+        if: needs.discover-matrix.outputs.release == 'true'
+        run: |
+          .venv/bin/python test/integration/era5.py --mode online \
+            --duckdb-version "$DUCKDB_VERSION" --json-report "$RUNNER_TEMP/era5.json"
+
+      - name: Run approved WeatherNext 3 SC-004 gate
+        if: needs.discover-matrix.outputs.release == 'true'
+        env:
+          ADC_JSON: ${{ secrets.WEATHERNEXT3_ADC_JSON }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ADC_JSON:?WEATHERNEXT3_ADC_JSON is required for release}"
+          umask 077
+          adc=$(mktemp "$RUNNER_TEMP/adc.XXXXXXXX")
+          trap 'rm -f -- "$adc"' EXIT
+          printf '%s' "$ADC_JSON" > "$adc"
+          unset ADC_JSON
+          GOOGLE_APPLICATION_CREDENTIALS="$adc" .venv/bin/python test/integration/weathernext3.py \
+            --mode online --iterations 20 --duckdb-version "$DUCKDB_VERSION" \
+            --json-report "$RUNNER_TEMP/weathernext3.json"
+
+      - name: Reject missing, skipped or outstanding live evidence
+        if: needs.discover-matrix.outputs.release == 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          for profile in ("era5", "weathernext3"):
+              report = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / f"{profile}.json").read_text())
+              if (report["duckdb_version"] != os.environ["DUCKDB_VERSION"] or report["mode"] != "online"
+                      or report["gate_status"] != "passed" or not report["results"]
+                      or any(result["status"] != "passed" for result in report["results"])):
+                  raise SystemExit(f"Incomplete {profile} release evidence")
+          PY
+
+      # Transfer only the exact tested binary across the matrix barrier.
+      - name: Cache verified binary for this workflow attempt
+        if: needs.discover-matrix.outputs.release == 'true'
+        uses: actions/cache/save@v4
+        with: &verified_binary
+          path: build/${{ matrix.duckdb_version }}/zarrzuela.duckdb_extension
+          key: verified-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.duckdb_version }}-${{ matrix.duckdb_platform }}
+
+  package:
+    needs: [discover-matrix, build-and-verify]
+    if: needs.discover-matrix.outputs.release == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix: ${{ fromJson(needs.discover-matrix.outputs.matrix) }}
+    env: *target_env
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore verified binary
+        id: verified
+        uses: actions/cache/restore@v4
+        with: *verified_binary
+      - name: Require exact cache match
+        if: steps.verified.outputs.cache-hit != 'true'
+        run: exit 1
+
+      - name: Package clean release artifact and generate SHA-256 manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_DIR="dist/${DUCKDB_VERSION}/${DUCKDB_PLATFORM}"
+          rm -rf "${PKG_DIR}"
+          mkdir -p "${PKG_DIR}"
+
+          install -m 0755 "build/${DUCKDB_VERSION}/zarrzuela.duckdb_extension" "${PKG_DIR}/zarrzuela.duckdb_extension"
+          install -m 0644 "sql/install.sql" "${PKG_DIR}/install.sql"
+          if [[ -f LICENSE ]]; then
+            install -m 0644 "LICENSE" "${PKG_DIR}/LICENSE"
+          fi
+
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+
+          version = os.environ["DUCKDB_VERSION"]
+          platform = os.environ["DUCKDB_PLATFORM"]
+          pkg_dir = pathlib.Path(f"dist/{version}/{platform}")
+          ext_file = pkg_dir / "zarrzuela.duckdb_extension"
+          sha256 = hashlib.sha256(ext_file.read_bytes()).hexdigest()
+
+          metadata = {
+              "extension": "zarrzuela",
+              "extension_version": os.environ["EXTENSION_VERSION"],
+              "duckdb_version": version,
+              "duckdb_tag": os.environ["DUCKDB_TAG"],
+              "duckdb_lane": os.environ["LANE"],
+              "duckdb_source_commit": os.environ["SOURCE_COMMIT"],
+              "platform": platform,
+              "rust_target": os.environ["RUST_TARGET"],
+              "target_triple": os.environ["TARGET_TRIPLE"],
+              "rust_toolchain": os.environ["RUST_CHANNEL"],
+              "abi_type": os.environ["ABI_TYPE"],
+              "abi_version_footer": os.environ["ABI_FOOTER_VERSION"],
+              "entry_point": os.environ["ENTRY_POINT"],
+              "test_controls": False,
+              "artifact": ext_file.name,
+              "artifact_size_bytes": ext_file.stat().st_size,
+              "artifact_sha256": sha256,
+          }
+          (pkg_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          # Generate and verify SHA-256 manifest (portable across Linux and macOS)
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+
+          pkg_dir = pathlib.Path(f"dist/{os.environ['DUCKDB_VERSION']}/{os.environ['DUCKDB_PLATFORM']}")
+          lines = []
+          for f in sorted(p for p in pkg_dir.iterdir() if p.is_file() and p.name != "SHA256SUMS"):
+              digest = hashlib.sha256(f.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {f.name}")
+          sums_path = pkg_dir / "SHA256SUMS"
+          sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          for line in sums_path.read_text(encoding="utf-8").splitlines():
+              expected, name = line.split("  ", 1)
+              actual = hashlib.sha256((pkg_dir / name).read_bytes()).hexdigest()
+              if actual != expected:
+                  raise SystemExit(f"SHA256 mismatch for {name}: expected {expected}, got {actual}")
+              print(f"{name}: OK")
+          PY
+
+          # Package hygiene gate: reject fixtures, private evidence, credentials, or dev artifacts
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          version = os.environ["DUCKDB_VERSION"]
+          platform = os.environ["DUCKDB_PLATFORM"]
+          pkg_dir = pathlib.Path(f"dist/{version}/{platform}")
+
+          allowed_files = {"zarrzuela.duckdb_extension", "install.sql", "metadata.json", "SHA256SUMS", "LICENSE"}
+          forbidden_substrings = (
+              ".zarr",
+              "truth.json",
+              "evidence",
+              "private",
+              "credential",
+              "adc",
+              ".secret",
+              ".env",
+              ".duckdb",
+              ".wal",
+              "test-controls",
+              "test_controls",
+          )
+          actual = sorted(p for p in pkg_dir.rglob("*") if p.is_file() or p.is_symlink())
+          for path in actual:
+              rel = path.relative_to(pkg_dir).as_posix()
+              if path.is_symlink():
+                  raise SystemExit(f"Symlink forbidden in release package: {rel}")
+              if rel not in allowed_files:
+                  raise SystemExit(f"Unexpected file in release package: {rel}")
+              lower = rel.lower()
+              for bad in forbidden_substrings:
+                  if bad in lower and rel != "zarrzuela.duckdb_extension":
+                      raise SystemExit(f"Forbidden artifact marker {bad!r} in release package: {rel}")
+
+          meta_text = (pkg_dir / "metadata.json").read_text(encoding="utf-8")
+          for secret_marker in ("refresh_token", "client_secret", "Authorization", "Bearer ", "/home/", "/Users/"):
+              if secret_marker in meta_text:
+                  raise SystemExit(f"Forbidden marker {secret_marker!r} found in metadata.json")
+
+          print(f"Package hygiene verified OK ({len(actual)} files): {[p.name for p in actual]}")
+          PY
+
+      - name: Upload staged release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zarrzuela-${{ matrix.duckdb_version }}-${{ matrix.duckdb_platform }}
+          path: dist/${{ matrix.duckdb_version }}/${{ matrix.duckdb_platform }}/
+          if-no-files-found: error
+          retention-days: 30
+
+  release-manifest:
+    name: Assemble combined checksum manifest
+    needs: [discover-matrix, package]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all staged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zarrzuela-*
+          path: dist_raw
+          merge-multiple: false
+
+      - name: Consolidate and verify SHA256SUMS.txt and RELEASE_MANIFEST.json
+        shell: bash
+        env:
+          EXPECTED_COUNT: ${{ needs.discover-matrix.outputs.entry_count }}
+          EXTENSION_VERSION: ${{ needs.discover-matrix.outputs.extension_version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import shutil
+
+          raw_root = pathlib.Path("dist_raw")
+          out_root = pathlib.Path("dist_bundle")
+          out_root.mkdir(parents=True, exist_ok=True)
+
+          meta_files = sorted(raw_root.rglob("metadata.json"))
+          expected_count = int(os.environ["EXPECTED_COUNT"])
+          if len(meta_files) != expected_count:
+              raise SystemExit(
+                  f"Expected {expected_count} staged artifacts, found {len(meta_files)}: {meta_files}"
+              )
+
+          checksum_lines = []
+          entries = []
+          for meta_path in meta_files:
+              src_dir = meta_path.parent
+              meta = json.loads(meta_path.read_text(encoding="utf-8"))
+              dst_dir = out_root / meta["duckdb_version"] / meta["platform"]
+              dst_dir.mkdir(parents=True, exist_ok=True)
+              for f in sorted(src_dir.iterdir()):
+                  if f.is_file():
+                      shutil.copy2(f, dst_dir / f.name)
+              ext_file = dst_dir / meta["artifact"]
+              actual_sha = hashlib.sha256(ext_file.read_bytes()).hexdigest()
+              if actual_sha != meta["artifact_sha256"]:
+                  raise SystemExit(
+                      f"Checksum mismatch for {ext_file}: expected {meta['artifact_sha256']}, got {actual_sha}"
+                  )
+              for f in sorted(dst_dir.iterdir()):
+                  if f.is_file() and f.name != "SHA256SUMS":
+                      rel = f.relative_to(out_root).as_posix()
+                      digest = hashlib.sha256(f.read_bytes()).hexdigest()
+                      checksum_lines.append(f"{digest}  {rel}")
+              entries.append(meta)
+
+          checksum_lines.sort(key=lambda line: line.split("  ", 1)[1])
+          (out_root / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+          manifest = {
+              "extension": "zarrzuela",
+              "extension_version": os.environ["EXTENSION_VERSION"],
+              "artifact_count": len(entries),
+              "artifacts": sorted(entries, key=lambda e: (e["duckdb_version"], e["platform"])),
+          }
+          (out_root / "RELEASE_MANIFEST.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          print(f"Consolidated {len(entries)} artifacts and {len(checksum_lines)} checksums.")
+          PY
+          (
+            cd dist_bundle
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zarrzuela-release-bundle-${{ needs.discover-matrix.outputs.extension_version }}
+          path: dist_bundle/
+          if-no-files-found: error
+          retention-days: 30
