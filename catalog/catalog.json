@@ -1,0 +1,11 @@
+{
+  "stac_version": "1.1.0",
+  "type": "Catalog",
+  "id": "zarrzuela",
+  "description": "Zarr stores for reanalysis and forecast queries. Check publication status at the source.",
+  "links": [
+    {"rel": "root", "href": "./catalog.json", "type": "application/json"},
+    {"rel": "child", "href": "./era5/collection.json", "type": "application/json"},
+    {"rel": "child", "href": "./weathernext3/collection.json", "type": "application/json"}
+  ]
+}

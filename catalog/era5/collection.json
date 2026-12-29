@@ -1,0 +1,26 @@
+{
+  "stac_version": "1.1.0",
+  "type": "Collection",
+  "id": "era5",
+  "title": "ARCO ERA5 hourly reanalysis",
+  "description": "Google's global 0.25 degree analysis-ready ERA5 store. Check valid_time_stop and valid_time_stop_era5t separately for final and preliminary data.",
+  "license": "other",
+  "extent": {
+    "spatial": {"bbox": [[-180, -90, 180, 90]]},
+    "temporal": {"interval": [["1940-01-01T00:00:00Z", null]]}
+  },
+  "links": [
+    {"rel": "root", "href": "../catalog.json", "type": "application/json"},
+    {"rel": "parent", "href": "../catalog.json", "type": "application/json"},
+    {"rel": "about", "href": "https://github.com/google-research/arco-era5"},
+    {"rel": "license", "href": "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview", "title": "Copernicus ERA5 licence and attribution"}
+  ],
+  "assets": {
+    "arco-hourly": {
+      "href": "gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3",
+      "title": "Hourly global fields including 37 pressure levels",
+      "type": "application/vnd+zarr",
+      "roles": ["data"]
+    }
+  }
+}

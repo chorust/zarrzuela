@@ -1,0 +1,26 @@
+{
+  "stac_version": "1.1.0",
+  "type": "Collection",
+  "id": "weathernext3",
+  "title": "WeatherNext 3 forecast statistics",
+  "description": "Canonical multi-initialization surface statistics. Access requires approval. Availability depends on the resolution group, initialization and published forecast horizon.",
+  "license": "other",
+  "extent": {
+    "spatial": {"bbox": [[-180, -90, 180, 90]]},
+    "temporal": {"interval": [["2024-01-01T00:00:00Z", null]]}
+  },
+  "links": [
+    {"rel": "root", "href": "../catalog.json", "type": "application/json"},
+    {"rel": "parent", "href": "../catalog.json", "type": "application/json"},
+    {"rel": "about", "href": "https://developers.google.com/weathernext/guides/gcs"},
+    {"rel": "license", "href": "https://developers.google.com/weathernext/guides/disclaimers"}
+  ],
+  "assets": {
+    "canonical-statistics": {
+      "href": "gs://weathernext_3_0_0_statistics/zarr/predictions.zarr",
+      "title": "Tiled forecast statistics at 0.1 and 0.05 degrees",
+      "type": "application/vnd+zarr",
+      "roles": ["data"]
+    }
+  }
+}
