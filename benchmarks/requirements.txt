@@ -1,0 +1,10 @@
+# Benchmark-only dependencies (kept separate from test/requirements.txt).
+# Example setup:
+#   uv venv .venv-bench && uv pip install --python .venv-bench/bin/python -r benchmarks/requirements.txt
+numpy>=2.0
+zarr>=3.0
+xarray>=2025.1
+dask[array]>=2025.1
+fsspec>=2025.3
+gcsfs>=2025.3
+numcodecs>=0.15

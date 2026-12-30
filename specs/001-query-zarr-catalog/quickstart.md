@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Rust `1.100.0` (pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml)), C++17 compiler, CMake, Make, and Python 3 with the pinned dependencies in [`test/requirements.txt`](../../test/requirements.txt) (`.venv/bin/python`).
-- Run commands from the repository root. Use `-unsigned` only for trusted local builds.
+- Run build and test commands from the repository root. To install a published binary without building, follow the [README quick start](../../README.md#quick-start). Use `-unsigned` only for extensions you trust.
 - Pinned DuckDB source trees, `extension-ci-tools`, and CLI binaries are defined in [`scripts/duckdb-runtimes.json`](../../scripts/duckdb-runtimes.json) and staged automatically by [`scripts/prepare-runtime.py`](../../scripts/prepare-runtime.py).
 
 ## Local catalog discovery (no extension needed)
@@ -145,6 +145,6 @@ Repeat on `2.0.1`. Pass `RUN_ARGS="--json-report build/reports/<profile>-<versio
 
 ## Automated CI release builds
 
-Push a `v*` tag or select `run_online_gates` on a manual run from `main` or a release tag to run the full release matrix. Configure the Actions secret `WEATHERNEXT3_ADC_JSON` with approved authorized-user ADC JSON. The workflow writes it to a temporary file for the WN3 step and removes it on exit. Pull requests run offline without provider credentials. Packaging waits for every version and platform to pass both live gates and both reader load orders.
+Select `run_online_gates` on a manual run from `main` to rehearse the complete release matrix without publishing. To publish, push a `vX.Y.Z` tag matching `EXTENSION_VERSION` in [`extension_config.cmake`](../../extension_config.cmake). Configure the Actions secret `WEATHERNEXT3_ADC_JSON` with approved authorized-user ADC JSON. The workflow writes it to a temporary file for the WN3 step and removes it on exit. Pull requests run offline without provider credentials.
 
-[`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds and verifies all `(version, platform)` pairs listed in `scripts/duckdb-runtimes.json` (`2.0.0` and `2.0.1` × `linux_arm64` / `linux_amd64`), checks the 512-byte CPP footer, minimal `DT_NEEDED` libraries, exported `zarrzuela_duckdb_cpp_init`, absent `zarrzuela_test_*` exports, offline matrix + load orders, package hygiene, and consolidated SHA-256 checksum manifests.
+[Release CI](../../.github/workflows/release.yml) verifies both DuckDB patches against Linux and macOS on ARM64 and x86-64. It checks the C++ ABI footer, entry point, test-control isolation, offline suites, both live gates, and community reader load orders where that reader is available. Packaging produces eight runtime-specific archives, `RELEASE_MANIFEST.json`, `SHA256SUMS.txt` for unpacked contents, and `ARCHIVE_SHA256SUMS.txt` for the archives and manifests. Tag releases install the downloaded archives with the target DuckDB CLI as part of publication; a CI rehearsal only stages workflow artifacts.
