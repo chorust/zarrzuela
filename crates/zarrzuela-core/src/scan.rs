@@ -33,8 +33,7 @@ use crate::planner::cost::ReadStrategy;
 use crate::planner::era5::{
     DEFAULT_BLOSC_PREFIX_BYTES, DEFAULT_ERA5_MERGE_GAP_LIMIT_BYTES, Era5ChunkJob, Era5ChunkPlan,
     Era5DirectoryPlanOutcome, Era5ObjectPlan, Era5PlanConfig,
-    decide_era5_prefix_probe, plan_blosc_prefix_read,
-    plan_era5_ineligible_full_read, plan_era5_with_blosc_outcome,
+    decide_era5_prefix_probe, plan_era5_ineligible_full_read, plan_era5_with_blosc_outcome,
 };
 use crate::planner::forecast::{DEFAULT_MERGE_GAP_LIMIT_BYTES, choose_shard_strategy};
 use crate::planner::profile::{CostProfileSnapshot, SampleFlags};
@@ -45,7 +44,8 @@ use crate::planner::{
 };
 use crate::products::{
     DispatchedProductQuery, ProductCoordinates, ProductKind, identify_product,
-    load_product_coordinates, product_adapter, resolve_product_query, validate_product_request,
+    load_product_coordinates_for_request, product_adapter, resolve_product_query,
+    validate_product_request,
 };
 use crate::runtime::{
     CacheAdmission, CacheLayer, ConnectionReportStore, ExecutionContext, ExecutionIdGenerator,
@@ -299,6 +299,14 @@ impl ObjectStore for DynStore {
         range: ByteRange,
     ) -> Result<ReadOutcome<Vec<u8>>, ZarrzuelaError> {
         self.0.get_range(req, range)
+    }
+
+    fn get_prefix(
+        &self,
+        req: &ReadRequest,
+        max_bytes: u64,
+    ) -> Result<ReadOutcome<Vec<u8>>, ZarrzuelaError> {
+        self.0.get_prefix(req, max_bytes)
     }
 
     fn backend(&self) -> StoreBackend {
@@ -642,9 +650,11 @@ pub fn bind_scan_with_runtime_and_access(
     // Step 2: Resolve candidate store(s) from catalog/collection or direct URI.
     let (primary_asset, candidates) = resolve_preview_candidates(runtime, &request, access)?;
 
-    // Step 3: For collections or multi-candidate requests, run candidate ranking via `plan_preview`.
+    // Step 3: Run candidate ranking via `plan_preview` only when multiple candidates exist.
+    // Single-candidate collections (e.g. bundled ERA5 / WN3) bind directly once, avoiding
+    // duplicate uncached metadata/coordinate round trips.
     let (selected_cand, execution_plan, pin_set, profile_json, decision_reason) =
-        if matches!(request.source, SourceSpec::Collection { .. }) || candidates.len() > 1 {
+        if candidates.len() > 1 {
             let preview_proj = match &request.projection {
                 Projection::All => manifest_opt.as_ref().map(|m| m.projection.clone()),
                 Projection::Columns(cols) => Some(cols.clone()),
@@ -684,6 +694,9 @@ pub fn bind_scan_with_runtime_and_access(
             let cand = candidates.into_iter().next().ok_or_else(|| {
                 ZarrzuelaError::unknown_source("no source candidate resolved for request")
             })?;
+            if let CandidateAuthStatus::AccessDenied { detail } = &cand.auth {
+                return Err(ZarrzuelaError::access_denied(detail.clone()));
+            }
             let ps = match &manifest_opt {
                 Some(m) => {
                     let pins = Arc::new(ManifestPinSet::from_manifest(m)?);
@@ -702,7 +715,16 @@ pub fn bind_scan_with_runtime_and_access(
                 }
                 None => None,
             };
-            (cand, None, ps, "{}".to_owned(), "direct_source".to_owned())
+            let reason = if matches!(request.source, SourceSpec::Collection { .. }) {
+                if request.asset.is_some() {
+                    "explicit_asset".to_owned()
+                } else {
+                    "sole_eligible_asset".to_owned()
+                }
+            } else {
+                "direct_source".to_owned()
+            };
+            (cand, None, ps, "{}".to_owned(), reason)
         };
 
     let raw_store = selected_cand.store.ok_or_else(|| {
@@ -1129,15 +1151,15 @@ fn bind_scan_inner(
         }
     };
 
-    // Probe Zarr v3 metadata first; when replay manifest is active, follow the pinned metadata
-    // format directly so a Zarr v2 manifest never probes an unpinned `zarr.json` (and vice versa).
+    // Probe Zarr v3 metadata first except for known Zarr v2 products (ERA5) or v2 replay manifests,
+    // avoiding a guaranteed 404 round trip on every cold ERA5 bind.
     let v3_key = format!("{prefix}/zarr.json");
     let v2_key = format!("{prefix}/.zarray");
     let zattrs_key = format!("{prefix}/.zattrs");
 
     let try_v3 = match &pin_set {
         Some(pins) => pins.is_pinned(&v3_key),
-        None => true,
+        None => product != ProductKind::Era5,
     };
 
     let v3_bytes = if try_v3 { read_meta(&v3_key)? } else { None };
@@ -1211,7 +1233,7 @@ fn bind_scan_inner(
             Some(a) => Arc::clone(a) as Arc<dyn ObjectStore>,
             None => Arc::clone(&store),
         };
-        let coords = load_product_coordinates(
+        let coords = load_product_coordinates_for_request(
             product,
             &descriptor,
             coord_store,
@@ -1219,6 +1241,7 @@ fn bind_scan_inner(
             &cancel,
             &mem,
             &pinned_versions,
+            Some(&request),
         )?;
         if let Some(a) = &coord_cache_adapter {
             let stats = std::mem::take(&mut *a.stats());
@@ -2336,6 +2359,14 @@ fn run_store_head(
     run_store_op(args, req.role, || args.store.head_object(req))
 }
 
+fn run_store_prefix(
+    args: &WorkerArgs,
+    req: &ReadRequest,
+    max_bytes: u64,
+) -> Result<ReadOutcome<Vec<u8>>, ZarrzuelaError> {
+    run_store_op(args, req.role, || args.store.get_prefix(req, max_bytes))
+}
+
 /// Runs independent fetch+decode jobs concurrently across bounded worker threads,
 /// feeding decoded items through a bounded queue to `emit` on the producer thread.
 /// Preserves cooperative cancellation and never loses non-cancellation errors.
@@ -2743,30 +2774,16 @@ fn fetch_and_decode_era5_job(
         memory_budget_bytes: pool.limit_bytes(),
     };
 
-    let head_req = ReadRequest::new(
-        args.scope.clone(),
-        key.clone(),
-        ObjectRole::Measurement,
-        VersionPin::Any,
-        args.producer_cancel.clone(),
-    )?;
-    let Some(meta) = run_store_head(args, &head_req)? else {
-        args.ctx.record_object_version(key, ObservedObjectVersion::fill_absent(ObjectRole::Measurement))?;
-        let unit = decoder.fill_full_chunk(&args.descriptor, pool)?;
-        return Ok(Era5DecodedChunk::Full(unit));
-    };
-
-    let pinned_ver = meta.version.clone();
-    let obj_size = meta.size_bytes;
-    let probe = decide_era5_prefix_probe(&args.descriptor, job, Some(obj_size), &config)?;
-    if probe.skip_probe {
-        // Reserve full object buffer BEFORE dispatching the network/disk read.
-        let _input_res = pool.try_reserve(obj_size, MemoryCategory::InputBuffer)?;
+    // Pre-check whether partial Blosc probing should be skipped BEFORE issuing any network request.
+    // For full-field slices or ineligible pipelines, issue a single full GET instead of HEAD + GET.
+    let pre_probe = decide_era5_prefix_probe(&args.descriptor, job, Some(1), &config)?;
+    if pre_probe.skip_probe {
+        let _input_res = pool.try_reserve(args.descriptor.chunk_byte_len, MemoryCategory::InputBuffer)?;
         let full_req = ReadRequest::new(
             args.scope.clone(),
             key.clone(),
             ObjectRole::Measurement,
-            VersionPin::Exact(pinned_ver),
+            VersionPin::Any,
             args.producer_cancel.clone(),
         )?;
         match run_store_get(args, &full_req)? {
@@ -2793,7 +2810,7 @@ fn fetch_and_decode_era5_job(
                     job.selected_logical_bytes,
                     &args.profile_snapshot,
                     &config,
-                    probe.reason,
+                    pre_probe.reason,
                 );
                 let dec_t0 = Instant::now();
                 let decoded = decode_era5_chunk_from_prefix_and_spans(
@@ -2811,27 +2828,31 @@ fn fetch_and_decode_era5_job(
                 return Ok(decoded);
             }
             ReadOutcome::Absent => {
-                args.ctx.record_object_version(key, ObservedObjectVersion::fill_absent(ObjectRole::Measurement))?;
+                args.ctx.record_object_version(
+                    key,
+                    ObservedObjectVersion::fill_absent(ObjectRole::Measurement),
+                )?;
                 let unit = decoder.fill_full_chunk(&args.descriptor, pool)?;
                 return Ok(Era5DecodedChunk::Full(unit));
             }
         }
     }
 
-    // Reserve initial prefix buffer BEFORE dispatching the speculative prefix read.
-    let prefix_plan = plan_blosc_prefix_read(obj_size, config.initial_prefix_bytes)?;
-    let mut prefix_res =
-        pool.try_reserve(prefix_plan.initial_range.len(), MemoryCategory::Directory)?;
-    let (mut prefix_bytes, mut prefix_wire_bytes) = match run_store_range(
+    // Reserve initial prefix buffer and fetch [0, initial_prefix_bytes) in a single round trip
+    // (obtaining object size and generation directly from the 206 Content-Range / x-goog-generation
+    // headers, avoiding an extra HEAD RTT per chunk).
+    let max_prefix = config.initial_prefix_bytes.max(16) as u64;
+    let mut prefix_res = pool.try_reserve(max_prefix, MemoryCategory::Directory)?;
+    let (pinned_ver, obj_size, mut prefix_bytes, mut prefix_wire_bytes) = match run_store_prefix(
         args,
         &ReadRequest::new(
             args.scope.clone(),
             key.clone(),
             ObjectRole::Measurement,
-            VersionPin::Exact(pinned_ver.clone()),
+            VersionPin::Any,
             args.producer_cancel.clone(),
         )?,
-        prefix_plan.initial_range,
+        max_prefix,
     )? {
         ReadOutcome::Present {
             data,
@@ -2842,12 +2863,19 @@ fn fetch_and_decode_era5_job(
         } => {
             args.ctx.record_object_version(
                 key,
-                ObservedObjectVersion::present(ObjectRole::Measurement, Some(size_bytes), version),
+                ObservedObjectVersion::present(
+                    ObjectRole::Measurement,
+                    Some(size_bytes),
+                    version.clone(),
+                ),
             )?;
-            (data, wire_bytes)
+            (version, size_bytes, data, wire_bytes)
         }
         ReadOutcome::Absent => {
-            args.ctx.record_object_version(key, ObservedObjectVersion::fill_absent(ObjectRole::Measurement))?;
+            args.ctx.record_object_version(
+                key,
+                ObservedObjectVersion::fill_absent(ObjectRole::Measurement),
+            )?;
             let unit = decoder.fill_full_chunk(&args.descriptor, pool)?;
             return Ok(Era5DecodedChunk::Full(unit));
         }
@@ -2985,28 +3013,79 @@ fn fetch_and_decode_era5_job(
     }
 
     // Fetch exact/merged non-prefix payload ranges aligned 1:1 with `object_plan.range_plan.ranges`.
+    // Reserve span bytes up front and issue multi-range fetches concurrently when multiple ranges
+    // exist for this chunk (bounded by scheduler slots).
     let planned_ranges: &[crate::planner::era5::Era5PlannedRange] = object_plan
         .range_plan
         .as_ref()
         .map_or(&[], |rp| rp.ranges.as_slice());
-    let mut fetched_spans: Vec<Vec<u8>> = Vec::with_capacity(planned_ranges.len());
     let mut span_reservations: Vec<MemoryReservation> = Vec::with_capacity(planned_ranges.len());
     for planned_range in planned_ranges {
-        // Reserve span bytes BEFORE issuing the range read.
         span_reservations.push(
             pool.try_reserve(planned_range.fetch_range.len(), MemoryCategory::InputBuffer)?,
         );
-        let out = run_store_range(
-            args,
-            &ReadRequest::new(
-                args.scope.clone(),
-                key.clone(),
-                ObjectRole::Measurement,
-                VersionPin::Exact(pinned_ver.clone()),
-                args.producer_cancel.clone(),
-            )?,
-            planned_range.fetch_range,
-        )?;
+    }
+    let range_outcomes: Vec<ReadOutcome<Vec<u8>>> = if planned_ranges.len() <= 1
+        || args.store.backend() != StoreBackend::Gcs
+    {
+        let mut outs = Vec::with_capacity(planned_ranges.len());
+        for planned_range in planned_ranges {
+            let out = run_store_range(
+                args,
+                &ReadRequest::new(
+                    args.scope.clone(),
+                    key.clone(),
+                    ObjectRole::Measurement,
+                    VersionPin::Exact(pinned_ver.clone()),
+                    args.producer_cancel.clone(),
+                )?,
+                planned_range.fetch_range,
+            )?;
+            outs.push(out);
+        }
+        outs
+    } else {
+        let worker_count = planned_ranges.len().min(4);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results: Mutex<Vec<Option<Result<ReadOutcome<Vec<u8>>, ZarrzuelaError>>>> =
+            Mutex::new((0..planned_ranges.len()).map(|_| None).collect());
+        thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::AcqRel);
+                        if i >= planned_ranges.len() {
+                            break;
+                        }
+                        let pr = &planned_ranges[i];
+                        let res = ReadRequest::new(
+                            args.scope.clone(),
+                            key.clone(),
+                            ObjectRole::Measurement,
+                            VersionPin::Exact(pinned_ver.clone()),
+                            args.producer_cancel.clone(),
+                        )
+                        .and_then(|req| run_store_range(args, &req, pr.fetch_range));
+                        let mut guard = results
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard[i] = Some(res);
+                    }
+                });
+            }
+        });
+        let mut guard = results
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut outs = Vec::with_capacity(planned_ranges.len());
+        for slot in guard.drain(..) {
+            outs.push(slot.expect("every range fetch produced a result")?);
+        }
+        outs
+    };
+
+    let mut fetched_spans: Vec<Vec<u8>> = Vec::with_capacity(planned_ranges.len());
+    for (planned_range, out) in planned_ranges.iter().zip(range_outcomes) {
         match out {
             ReadOutcome::Present { data, wire_bytes, .. } => {
                 let payload_part = planned_range.payload_bytes.min(wire_bytes);

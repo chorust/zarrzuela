@@ -342,6 +342,8 @@ impl GcsStore {
             .http_status_as_error(false)
             .https_only(https_only)
             .max_redirects(0)
+            .max_idle_connections_per_host(16)
+            .max_idle_connections(32)
             .accept_encoding("identity")
             .timeout_connect(Some(config.connect_timeout))
             .timeout_recv_response(Some(config.recv_response_timeout))
@@ -815,6 +817,103 @@ impl ObjectStore for GcsStore {
         })
     }
 
+    fn get_prefix(
+        &self,
+        req: &ReadRequest,
+        max_bytes: u64,
+    ) -> Result<ReadOutcome<Vec<u8>>, ZarrzuelaError> {
+        if max_bytes == 0 {
+            return Err(ZarrzuelaError::invalid_selection(
+                "prefix read length must be positive",
+            ));
+        }
+        self.authorize_request(req)?;
+        let object_name = self.uri.full_object_name(&req.key)?;
+        let url = self.build_object_url(&object_name, req, true)?;
+        let requested = ByteRange::new(0, max_bytes)?;
+        let (mut resp, attempts) = self.send_with_auth_retry(req, &url, Some(requested))?;
+        let status = resp.status().as_u16();
+
+        match status {
+            206 => {}
+            200 => {
+                drop(resp);
+                return Err(ZarrzuelaError::corrupt_data(format!(
+                    "{}: server ignored byte-range request (HTTP 200 instead of 206)",
+                    req.key
+                )));
+            }
+            404 => {
+                let sample = read_bounded_sample(&mut resp, MAX_ERROR_BODY_SAMPLE_BYTES);
+                record_failed_wire_bytes(sample.len() as u64);
+                ensure_absent_allowed(&req.pin, &req.key)?;
+                return Ok(ReadOutcome::Absent);
+            }
+            412 => {
+                let sample = read_bounded_sample(&mut resp, MAX_ERROR_BODY_SAMPLE_BYTES);
+                record_failed_wire_bytes(sample.len() as u64);
+                return Err(ZarrzuelaError::source_changed(format!(
+                    "{}: object version precondition failed (HTTP 412)",
+                    req.key
+                )));
+            }
+            416 => {
+                let sample = read_bounded_sample(&mut resp, MAX_ERROR_BODY_SAMPLE_BYTES);
+                record_failed_wire_bytes(sample.len() as u64);
+                return Err(ZarrzuelaError::corrupt_data(format!(
+                    "{}: prefix byte range {requested} not satisfiable (HTTP 416)",
+                    req.key
+                )));
+            }
+            408 | 429 | 500 | 502 | 503 | 504 => {
+                let sample = read_bounded_sample(&mut resp, MAX_ERROR_BODY_SAMPLE_BYTES);
+                record_failed_wire_bytes(sample.len() as u64);
+                return Err(ZarrzuelaError::transport(format!(
+                    "{}: transient HTTP {status}",
+                    req.key
+                )));
+            }
+            other => {
+                let sample = read_bounded_sample(&mut resp, MAX_ERROR_BODY_SAMPLE_BYTES);
+                record_failed_wire_bytes(sample.len() as u64);
+                return Err(ZarrzuelaError::transport(format!(
+                    "{}: unexpected HTTP {other}",
+                    req.key
+                )));
+            }
+        }
+
+        validate_identity_encoding(&resp, &req.key)?;
+        let version = extract_generation_header(&resp, &req.key)?;
+        validate_version_pin(&req.pin, &version, &req.key)?;
+
+        let (actual_len, total_size) = validate_prefix_content_range(&resp, max_bytes, &req.key)?;
+        if let Some(declared_len) = parse_content_length(&resp, &req.key)?
+            && declared_len != actual_len
+        {
+            return Err(ZarrzuelaError::corrupt_data(format!(
+                "{}: Content-Length {declared_len} disagrees with prefix Content-Range ({actual_len} bytes)",
+                req.key
+            )));
+        }
+
+        let data = read_body_exact_or_bounded(
+            &mut resp,
+            Some(actual_len),
+            actual_len,
+            &req.cancel,
+            &req.key,
+        )?;
+        let wire_bytes = data.len() as u64;
+        Ok(ReadOutcome::Present {
+            data,
+            version,
+            size_bytes: total_size,
+            wire_bytes,
+            attempts,
+        })
+    }
+
     fn backend(&self) -> StoreBackend {
         StoreBackend::Gcs
     }
@@ -1016,6 +1115,69 @@ fn validate_content_range(
         )));
     }
     Ok(total)
+}
+
+fn validate_prefix_content_range(
+    resp: &Response<ureq::Body>,
+    max_bytes: u64,
+    context: &str,
+) -> Result<(u64, u64), ZarrzuelaError> {
+    let val = resp
+        .headers()
+        .get("content-range")
+        .ok_or_else(|| {
+            ZarrzuelaError::corrupt_data(format!(
+                "{context}: missing Content-Range header on HTTP 206 response"
+            ))
+        })?;
+    let raw = val
+        .to_str()
+        .map_err(|_| {
+            ZarrzuelaError::corrupt_data(format!("{context}: invalid Content-Range header"))
+        })?
+        .trim();
+
+    let (unit, spec) = raw.split_once(' ').ok_or_else(|| {
+        ZarrzuelaError::corrupt_data(format!("{context}: malformed Content-Range header"))
+    })?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Err(ZarrzuelaError::corrupt_data(format!(
+            "{context}: unsupported Content-Range unit"
+        )));
+    }
+    let (span, total_str) = spec.split_once('/').ok_or_else(|| {
+        ZarrzuelaError::corrupt_data(format!("{context}: malformed Content-Range header"))
+    })?;
+    if span == "*" || total_str == "*" {
+        return Err(ZarrzuelaError::corrupt_data(format!(
+            "{context}: unsatisfied or unknown-total Content-Range"
+        )));
+    }
+    let (start_str, end_str) = span.split_once('-').ok_or_else(|| {
+        ZarrzuelaError::corrupt_data(format!("{context}: malformed Content-Range span"))
+    })?;
+    let start = start_str.parse::<u64>().map_err(|_| {
+        ZarrzuelaError::corrupt_data(format!("{context}: invalid Content-Range start"))
+    })?;
+    let end_inclusive = end_str.parse::<u64>().map_err(|_| {
+        ZarrzuelaError::corrupt_data(format!("{context}: invalid Content-Range end"))
+    })?;
+    let total = total_str.parse::<u64>().map_err(|_| {
+        ZarrzuelaError::corrupt_data(format!("{context}: invalid Content-Range total"))
+    })?;
+
+    if total == 0 || start != 0 {
+        return Err(ZarrzuelaError::corrupt_data(format!(
+            "{context}: prefix Content-Range '{raw}' must start at 0 with positive total"
+        )));
+    }
+    let expected_end_inclusive = max_bytes.min(total) - 1;
+    if end_inclusive != expected_end_inclusive {
+        return Err(ZarrzuelaError::corrupt_data(format!(
+            "{context}: prefix Content-Range '{raw}' does not match expected 0-{expected_end_inclusive}/{total}"
+        )));
+    }
+    Ok((end_inclusive + 1, total))
 }
 
 fn read_body_exact_or_bounded(

@@ -280,17 +280,43 @@ pub fn load_product_coordinates(
     memory: &MemoryPool,
     pinned_versions: &BTreeMap<String, VersionPin>,
 ) -> Result<ProductCoordinates, ZarrzuelaError> {
+    load_product_coordinates_for_request(
+        kind,
+        desc,
+        store,
+        scope,
+        cancel,
+        memory,
+        pinned_versions,
+        None,
+    )
+}
+
+/// Like [`load_product_coordinates`], passing the optional [`ScanRequest`] so products can
+/// load only the coordinate chunks required by the query.
+#[allow(clippy::too_many_arguments)]
+pub fn load_product_coordinates_for_request(
+    kind: ProductKind,
+    desc: &ArrayDescriptor,
+    store: Arc<dyn ObjectStore>,
+    scope: &AccessScope,
+    cancel: &CancelToken,
+    memory: &MemoryPool,
+    pinned_versions: &BTreeMap<String, VersionPin>,
+    request: Option<&ScanRequest>,
+) -> Result<ProductCoordinates, ZarrzuelaError> {
     match kind {
         ProductKind::Era5 => {
             let field_kind = Era5Adapter::classify_field(desc)?;
             let need_level = field_kind == Era5FieldKind::PressureLevel;
-            let coords = Era5Adapter::load_coordinates(
+            let coords = Era5Adapter::load_coordinates_for_request(
                 store,
                 scope,
                 cancel,
                 memory,
                 need_level,
                 pinned_versions,
+                request,
             )?;
             Ok(ProductCoordinates::Era5(coords))
         }

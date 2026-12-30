@@ -443,6 +443,45 @@ pub trait ObjectStore: Send + Sync {
         range: ByteRange,
     ) -> Result<ReadOutcome<Vec<u8>>, ZarrzuelaError>;
 
+    /// Reads up to `max_bytes` from byte offset `0` in a single request, returning both the
+    /// prefix bytes and the object's total `size_bytes` and `version`.
+    ///
+    /// Default implementation falls back to `head_object` + `get_range`. Backends with native
+    /// range clamping (such as GCS and local files) override this to avoid an extra HEAD RTT.
+    fn get_prefix(
+        &self,
+        req: &ReadRequest,
+        max_bytes: u64,
+    ) -> Result<ReadOutcome<Vec<u8>>, ZarrzuelaError> {
+        if max_bytes == 0 {
+            return Err(ZarrzuelaError::invalid_selection(
+                "prefix read length must be positive",
+            ));
+        }
+        let Some(meta) = self.head_object(req)? else {
+            return Ok(ReadOutcome::Absent);
+        };
+        if meta.size_bytes == 0 {
+            return Ok(ReadOutcome::Present {
+                data: Vec::new(),
+                version: meta.version,
+                size_bytes: 0,
+                wire_bytes: 0,
+                attempts: 1,
+            });
+        }
+        let end = max_bytes.min(meta.size_bytes);
+        let range = ByteRange::new(0, end)?;
+        let pinned_req = ReadRequest::new(
+            req.scope.clone(),
+            req.key.clone(),
+            req.role,
+            VersionPin::Exact(meta.version),
+            req.cancel.clone(),
+        )?;
+        self.get_range(&pinned_req, range)
+    }
+
     /// Returns the backend kind of this store.
     fn backend(&self) -> StoreBackend;
 

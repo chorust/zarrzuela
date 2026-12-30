@@ -451,6 +451,49 @@ impl ObjectStore for LocalStore {
         self.read_internal(req, Some(range), || {})
     }
 
+    fn get_prefix(
+        &self,
+        req: &ReadRequest,
+        max_bytes: u64,
+    ) -> Result<ReadOutcome<Vec<u8>>, ZarrzuelaError> {
+        if max_bytes == 0 {
+            return Err(ZarrzuelaError::invalid_selection(
+                "prefix read length must be positive",
+            ));
+        }
+        self.authorize_request(req)?;
+        let resolved = match self.resolve_key(&req.key) {
+            Ok(p) => p,
+            Err(ReadClassification::Absent) => {
+                ensure_absent_allowed(&req.pin, &req.key)?;
+                return Ok(ReadOutcome::Absent);
+            }
+            Err(ReadClassification::Error(err)) => return Err(err),
+        };
+        let (file, before_id) = match self.open_verified(&req.key, &resolved) {
+            Ok(v) => v,
+            Err(ReadClassification::Absent) => {
+                ensure_absent_allowed(&req.pin, &req.key)?;
+                return Ok(ReadOutcome::Absent);
+            }
+            Err(ReadClassification::Error(err)) => return Err(err),
+        };
+        let version = ObjectVersion::Local(before_id);
+        validate_version_pin(&req.pin, &version, &req.key)?;
+        let len_u64 = max_bytes.min(before_id.len);
+        let data = read_exact_at(&file, 0, len_u64, &req.cancel, &req.key)?;
+        self.verify_after_read(&req.key, &resolved, &file, before_id)?;
+        req.cancel.check()?;
+        let wire_bytes = data.len() as u64;
+        Ok(ReadOutcome::Present {
+            data,
+            version,
+            size_bytes: before_id.len,
+            wire_bytes,
+            attempts: 1,
+        })
+    }
+
     fn backend(&self) -> StoreBackend {
         StoreBackend::Local
     }

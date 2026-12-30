@@ -25,7 +25,7 @@ use crate::model::{
     PlanCandidateRow, ScanRequest, SourceIdentity, SourceSpec, VersionManifest, ZarrzuelaError,
 };
 use crate::products::{
-    ProductKind, identify_product, load_product_coordinates, resolve_product_query,
+    ProductKind, identify_product, load_product_coordinates_for_request, resolve_product_query,
 };
 use crate::runtime::MemoryPool;
 use crate::planner::candidates::{
@@ -593,13 +593,24 @@ pub fn bind_array_descriptor_pinned(
     pin_set: Option<&ManifestPinSet>,
     cancel: &CancelToken,
 ) -> Result<ArrayDescriptor, ZarrzuelaError> {
+    bind_array_descriptor_with_hint(store, scope, array_path, pin_set, true, cancel)
+}
+
+fn bind_array_descriptor_with_hint(
+    store: &dyn ObjectStore,
+    scope: &AccessScope,
+    array_path: &ArrayPath,
+    pin_set: Option<&ManifestPinSet>,
+    probe_v3_first: bool,
+    cancel: &CancelToken,
+) -> Result<ArrayDescriptor, ZarrzuelaError> {
     let v3_key = format!("{}/zarr.json", array_path.as_str());
     let zarray_key = format!("{}/.zarray", array_path.as_str());
     let zattrs_key = format!("{}/.zattrs", array_path.as_str());
 
     let try_v3 = match pin_set {
         Some(pins) => pins.is_pinned(&v3_key),
-        None => true,
+        None => probe_v3_first,
     };
 
     if try_v3 {
@@ -1140,11 +1151,17 @@ pub fn plan_preview(
             )))),
         };
 
-        let desc = match bind_array_descriptor_pinned(
+        let initial_product = identify_product(
+            &input.request.source,
+            cand.collection_id.as_deref(),
+            Some(&cand.canonical_source),
+        );
+        let desc = match bind_array_descriptor_with_hint(
             meta_store_arc.as_ref(),
             scope,
             &input.request.array_path,
             pin_set.as_deref(),
+            initial_product != ProductKind::Era5,
             &input.cancel,
         ) {
             Ok(d) => d,
@@ -1183,7 +1200,7 @@ pub fn plan_preview(
             let pinned_versions = build_pinned_versions_map(pin_set.as_deref());
             let mem = MemoryPool::new(input.request.memory_budget);
             let coord_store: Arc<dyn ObjectStore> = Arc::new(ArcStore(Arc::clone(&meta_store_arc)));
-            let coords = match load_product_coordinates(
+            let coords = match load_product_coordinates_for_request(
                 product,
                 &desc,
                 coord_store,
@@ -1191,6 +1208,7 @@ pub fn plan_preview(
                 &input.cancel,
                 &mem,
                 &pinned_versions,
+                Some(&input.request),
             ) {
                 Ok(c) => c,
                 Err(err) => {

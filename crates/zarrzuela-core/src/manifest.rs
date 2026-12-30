@@ -1226,6 +1226,64 @@ impl<S: ObjectStore> ObjectStore for PinnedObjectStore<S> {
         }
     }
 
+    fn get_prefix(
+        &self,
+        req: &ReadRequest,
+        max_bytes: u64,
+    ) -> Result<ReadOutcome<Vec<u8>>, ZarrzuelaError> {
+        if max_bytes == 0 {
+            return Err(ZarrzuelaError::invalid_selection(
+                "prefix read length must be positive",
+            ));
+        }
+        req.cancel.check()?;
+        let (expectation, effective_pin) =
+            self.pins.merge_request_pin(&req.key, req.role, &req.pin)?;
+        match expectation {
+            PinExpectation::FillAbsent { .. } => {
+                self.verify_still_absent(req)?;
+                Ok(ReadOutcome::Absent)
+            }
+            PinExpectation::Present { size_bytes, .. } => {
+                let clamped = max_bytes.min(size_bytes);
+                let pinned_req = ReadRequest::new(
+                    req.scope.clone(),
+                    req.key.clone(),
+                    req.role,
+                    effective_pin,
+                    req.cancel.clone(),
+                )?;
+                match self.inner.get_prefix(&pinned_req, clamped)? {
+                    ReadOutcome::Absent => {
+                        self.pins.verify_observed_absent(&req.key, req.role)?;
+                        Ok(ReadOutcome::Absent)
+                    }
+                    ReadOutcome::Present {
+                        data,
+                        version,
+                        size_bytes: observed_size,
+                        wire_bytes,
+                        attempts,
+                    } => {
+                        self.pins.verify_observed_present(
+                            &req.key,
+                            req.role,
+                            observed_size,
+                            &version,
+                        )?;
+                        Ok(ReadOutcome::Present {
+                            data,
+                            version,
+                            size_bytes: observed_size,
+                            wire_bytes,
+                            attempts,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
     fn backend(&self) -> StoreBackend {
         self.inner.backend()
     }

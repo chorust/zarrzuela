@@ -118,9 +118,14 @@ impl Era5PublicationLimits {
 }
 
 /// Strictly ascending UTC time coordinate axis decoded from CF-style units.
+///
+/// May hold either the full axis (starting at index 0) or a sparse subset of decoded chunks
+/// covering the indices requested by an index-mode or time-range query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Era5TimeAxis {
+    total_len: usize,
     times: Vec<DateTime<Utc>>,
+    sparse: BTreeMap<u64, Vec<DateTime<Utc>>>,
 }
 
 impl Era5TimeAxis {
@@ -137,7 +142,61 @@ impl Era5TimeAxis {
                 ));
             }
         }
-        Ok(Self { times })
+        let total_len = times.len();
+        Ok(Self {
+            total_len,
+            times,
+            sparse: BTreeMap::new(),
+        })
+    }
+
+    /// Creates a sparsely loaded time axis from validated ascending chunk slices keyed by their
+    /// starting global index.
+    pub fn from_sparse_chunks(
+        total_len: usize,
+        chunks: BTreeMap<u64, Vec<DateTime<Utc>>>,
+    ) -> Result<Self, ZarrzuelaError> {
+        if total_len == 0 {
+            return Err(ZarrzuelaError::corrupt_data(
+                "ERA5 time axis must not be empty",
+            ));
+        }
+        let mut prev_end: Option<(u64, DateTime<Utc>)> = None;
+        for (&start, vals) in &chunks {
+            if vals.is_empty() {
+                return Err(ZarrzuelaError::corrupt_data(
+                    "ERA5 time coordinate chunk must not be empty",
+                ));
+            }
+            for pair in vals.windows(2) {
+                if pair[1] <= pair[0] {
+                    return Err(ZarrzuelaError::corrupt_data(
+                        "ERA5 time axis must be strictly ascending without duplicates",
+                    ));
+                }
+            }
+            let end = start
+                .checked_add(vals.len() as u64)
+                .ok_or_else(|| ZarrzuelaError::corrupt_data("ERA5 time index overflow"))?;
+            if end > total_len as u64 {
+                return Err(ZarrzuelaError::corrupt_data(
+                    "ERA5 time coordinate chunk exceeds axis length",
+                ));
+            }
+            if let Some((p_end, p_last)) = prev_end {
+                if start < p_end || vals[0] <= p_last {
+                    return Err(ZarrzuelaError::corrupt_data(
+                        "ERA5 time axis chunks must be non-overlapping and strictly ascending",
+                    ));
+                }
+            }
+            prev_end = Some((end, *vals.last().unwrap()));
+        }
+        Ok(Self {
+            total_len,
+            times: Vec::new(),
+            sparse: chunks,
+        })
     }
 
     /// Decodes integer CF offsets (`"<unit> since <epoch>"`) into UTC timestamps.
@@ -158,12 +217,12 @@ impl Era5TimeAxis {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.times.len()
+        self.total_len
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.times.is_empty()
+        self.total_len == 0
     }
 
     #[must_use]
@@ -175,12 +234,24 @@ impl Era5TimeAxis {
         let i = usize::try_from(idx).map_err(|_| {
             ZarrzuelaError::invalid_selection(format!("time index {idx} out of range"))
         })?;
-        self.times.get(i).copied().ok_or_else(|| {
-            ZarrzuelaError::invalid_selection(format!(
-                "time index {idx} out of bounds for length {}",
-                self.times.len()
-            ))
-        })
+        if !self.times.is_empty() {
+            return self.times.get(i).copied().ok_or_else(|| {
+                ZarrzuelaError::invalid_selection(format!(
+                    "time index {idx} out of bounds for length {}",
+                    self.total_len
+                ))
+            });
+        }
+        if let Some((&start, chunk)) = self.sparse.range(..=idx).next_back() {
+            let local = (idx - start) as usize;
+            if let Some(&dt) = chunk.get(local) {
+                return Ok(dt);
+            }
+        }
+        Err(ZarrzuelaError::invalid_selection(format!(
+            "time index {idx} out of bounds for length {}",
+            self.total_len
+        )))
     }
 
     /// Resolves a half-open UTC interval `[start, stop)` into a half-open index slice
@@ -198,13 +269,37 @@ impl Era5TimeAxis {
         if start == stop {
             return Ok((SliceRange { start: 0, stop: 0 }, Vec::new()));
         }
-        let s_idx = self.times.partition_point(|&t| t < start);
-        let e_idx = self.times.partition_point(|&t| t < stop);
-        if e_idx <= s_idx {
-            return Ok((SliceRange { start: 0, stop: 0 }, Vec::new()));
+        if !self.times.is_empty() {
+            let s_idx = self.times.partition_point(|&t| t < start);
+            let e_idx = self.times.partition_point(|&t| t < stop);
+            if e_idx <= s_idx {
+                return Ok((SliceRange { start: 0, stop: 0 }, Vec::new()));
+            }
+            let slice = SliceRange::new(s_idx as i64, e_idx as i64)?;
+            return Ok((slice, self.times[s_idx..e_idx].to_vec()));
         }
-        let slice = SliceRange::new(s_idx as i64, e_idx as i64)?;
-        Ok((slice, self.times[s_idx..e_idx].to_vec()))
+        // Sparse chunks cover every index intersecting [start, stop) contiguously.
+        let mut first_idx: Option<u64> = None;
+        let mut last_idx_excl: u64 = 0;
+        let mut matched = Vec::new();
+        for (&chunk_start, vals) in &self.sparse {
+            let s_local = vals.partition_point(|&t| t < start);
+            let e_local = vals.partition_point(|&t| t < stop);
+            if e_local > s_local {
+                let g_start = chunk_start + s_local as u64;
+                let g_end = chunk_start + e_local as u64;
+                if first_idx.is_none() {
+                    first_idx = Some(g_start);
+                }
+                last_idx_excl = g_end;
+                matched.extend_from_slice(&vals[s_local..e_local]);
+            }
+        }
+        let Some(s_idx) = first_idx else {
+            return Ok((SliceRange { start: 0, stop: 0 }, Vec::new()));
+        };
+        let slice = SliceRange::new(s_idx as i64, last_idx_excl as i64)?;
+        Ok((slice, matched))
     }
 }
 
@@ -270,95 +365,270 @@ impl Era5Adapter {
         need_level: bool,
         pinned_versions: &BTreeMap<String, VersionPin>,
     ) -> Result<Era5Coordinates, ZarrzuelaError> {
-        let mut dependencies = Vec::new();
+        Self::load_coordinates_for_request(
+            store,
+            scope,
+            cancel,
+            memory,
+            need_level,
+            pinned_versions,
+            None,
+        )
+    }
 
-        // 1. Store root .zattrs (publication limits).
-        let attrs_key = ".zattrs";
-        let attrs_pin = pinned_versions
-            .get(attrs_key)
-            .cloned()
-            .unwrap_or(VersionPin::Any);
-        let attrs_req = ReadRequest {
-            scope: scope.clone(),
-            key: attrs_key.to_owned(),
-            role: ObjectRole::Publication,
-            pin: attrs_pin,
-            cancel: cancel.clone(),
-        };
-        let attrs_raw = match store.get_object(&attrs_req)? {
-            ReadOutcome::Present {
-                data,
-                version,
-                size_bytes,
-                ..
-            } => {
-                dependencies.push(ManifestObject::present(
-                    attrs_key,
-                    ObjectRole::Publication,
-                    size_bytes,
+    /// Resolves publication limits and coordinate arrays, fetching metadata/chunks concurrently
+    /// and loading only the needed `time` chunks (and skipping unused `latitude`/`longitude`/`level`
+    /// axes for index-mode queries).
+    pub fn load_coordinates_for_request(
+        store: Arc<dyn ObjectStore>,
+        scope: &AccessScope,
+        cancel: &CancelToken,
+        memory: &MemoryPool,
+        need_level: bool,
+        pinned_versions: &BTreeMap<String, VersionPin>,
+        request: Option<&ScanRequest>,
+    ) -> Result<Era5Coordinates, ZarrzuelaError> {
+        let index_only = request.is_some_and(|r| !r.is_coordinate_mode());
+        let need_spatial = !index_only;
+        let load_level = need_level && !index_only;
+
+        // Phase 1: Fetch root .zattrs plus coordinate metadata (.zarray / .zattrs) concurrently.
+        let mut meta_tasks: Vec<(String, ObjectRole, bool)> = vec![
+            (".zattrs".to_owned(), ObjectRole::Publication, true),
+            ("time/.zarray".to_owned(), ObjectRole::Metadata, true),
+            ("time/.zattrs".to_owned(), ObjectRole::Metadata, false),
+        ];
+        if need_spatial {
+            meta_tasks.push(("latitude/.zarray".to_owned(), ObjectRole::Metadata, true));
+            meta_tasks.push(("latitude/.zattrs".to_owned(), ObjectRole::Metadata, false));
+            meta_tasks.push(("longitude/.zarray".to_owned(), ObjectRole::Metadata, true));
+            meta_tasks.push(("longitude/.zattrs".to_owned(), ObjectRole::Metadata, false));
+        }
+        if load_level {
+            meta_tasks.push(("level/.zarray".to_owned(), ObjectRole::Metadata, true));
+            meta_tasks.push(("level/.zattrs".to_owned(), ObjectRole::Metadata, false));
+        }
+
+        let meta_results = fetch_objects_parallel(&store, scope, cancel, pinned_versions, &meta_tasks)?;
+        let mut dependencies = Vec::new();
+        let mut meta_by_key: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+        for ((key, role, required), outcome) in meta_tasks.into_iter().zip(meta_results) {
+            match outcome {
+                ReadOutcome::Present {
+                    data,
                     version,
-                )?);
-                String::from_utf8(data).map_err(|e| {
-                    ZarrzuelaError::corrupt_data(format!("ERA5 root .zattrs not UTF-8: {e}"))
-                })?
+                    size_bytes,
+                    ..
+                } => {
+                    dependencies.push(ManifestObject::present(&key, role, size_bytes, version)?);
+                    meta_by_key.insert(key, Some(data));
+                }
+                ReadOutcome::Absent => {
+                    if required {
+                        if key == ".zattrs" {
+                            return Err(ZarrzuelaError::unavailable(
+                                "ERA5 store missing root .zattrs publication metadata",
+                            ));
+                        }
+                        return Err(ZarrzuelaError::unknown_source(format!(
+                            "required metadata object '{key}' not found"
+                        )));
+                    }
+                    meta_by_key.insert(key, None);
+                }
             }
-            ReadOutcome::Absent => {
-                return Err(ZarrzuelaError::unavailable(
-                    "ERA5 store missing root .zattrs publication metadata",
-                ));
-            }
-        };
+        }
+
+        let attrs_raw = String::from_utf8(
+            meta_by_key
+                .remove(".zattrs")
+                .flatten()
+                .ok_or_else(|| {
+                    ZarrzuelaError::unavailable(
+                        "ERA5 store missing root .zattrs publication metadata",
+                    )
+                })?,
+        )
+        .map_err(|e| ZarrzuelaError::corrupt_data(format!("ERA5 root .zattrs not UTF-8: {e}")))?;
         let limits = Era5PublicationLimits::from_root_attrs_json(&attrs_raw)?;
 
-        // 2. Time coordinate array.
-        let (time_desc, time_raw) = read_v2_coord_array(
-            &store,
-            scope,
-            cancel,
-            memory,
-            "time",
-            pinned_versions,
-            &mut dependencies,
-        )?;
-        let time = decode_time_axis(&time_desc, &time_raw)?;
-
-        // 3. Latitude and longitude axes.
-        let (_, lat_vals) = read_v2_coord_array(
-            &store,
-            scope,
-            cancel,
-            memory,
-            "latitude",
-            pinned_versions,
-            &mut dependencies,
-        )?;
-        let latitude = CoordinateAxis::new(scalars_to_f64(&lat_vals, "latitude")?)?;
-
-        let (_, lon_vals) = read_v2_coord_array(
-            &store,
-            scope,
-            cancel,
-            memory,
-            "longitude",
-            pinned_versions,
-            &mut dependencies,
-        )?;
-        let longitude = LongitudeAxis::new(scalars_to_f64(&lon_vals, "longitude")?)?;
-
-        // 4. Optional pressure level axis.
-        let level = if need_level {
-            let (_, lvl_vals) = read_v2_coord_array(
-                &store,
-                scope,
-                cancel,
-                memory,
-                "level",
-                pinned_versions,
-                &mut dependencies,
-            )?;
-            Some(CoordinateAxis::new(scalars_to_f64(&lvl_vals, "level")?)?)
+        let time_desc = parse_coord_descriptor("time", &mut meta_by_key)?;
+        let lat_desc = if need_spatial {
+            Some(parse_coord_descriptor("latitude", &mut meta_by_key)?)
         } else {
             None
+        };
+        let lon_desc = if need_spatial {
+            Some(parse_coord_descriptor("longitude", &mut meta_by_key)?)
+        } else {
+            None
+        };
+        let lvl_desc = if load_level {
+            Some(parse_coord_descriptor("level", &mut meta_by_key)?)
+        } else {
+            None
+        };
+
+        // Determine which `time` chunks are actually required.
+        let time_chunk_indices = select_needed_time_chunks(&time_desc, request, pinned_versions)?;
+
+        // Phase 2: Fetch required coordinate chunks concurrently (time + spatial + level).
+        let mut chunk_tasks: Vec<(String, ObjectRole, bool)> = Vec::new();
+        for &cid in &time_chunk_indices {
+            chunk_tasks.push((
+                time_desc.chunk_object_key(&[cid])?,
+                ObjectRole::Coordinate,
+                true,
+            ));
+        }
+        let lat_chunk_count = lat_desc.as_ref().map_or(0, |d| d.outer_grid_shape[0]);
+        if let Some(d) = &lat_desc {
+            for cid in 0..lat_chunk_count {
+                chunk_tasks.push((d.chunk_object_key(&[cid])?, ObjectRole::Coordinate, true));
+            }
+        }
+        let lon_chunk_count = lon_desc.as_ref().map_or(0, |d| d.outer_grid_shape[0]);
+        if let Some(d) = &lon_desc {
+            for cid in 0..lon_chunk_count {
+                chunk_tasks.push((d.chunk_object_key(&[cid])?, ObjectRole::Coordinate, true));
+            }
+        }
+        let lvl_chunk_count = lvl_desc.as_ref().map_or(0, |d| d.outer_grid_shape[0]);
+        if let Some(d) = &lvl_desc {
+            for cid in 0..lvl_chunk_count {
+                chunk_tasks.push((d.chunk_object_key(&[cid])?, ObjectRole::Coordinate, true));
+            }
+        }
+
+        let mut chunk_results =
+            fetch_objects_parallel(&store, scope, cancel, pinned_versions, &chunk_tasks)?
+                .into_iter();
+        let mut take_chunk = |key: &str| -> Result<Vec<u8>, ZarrzuelaError> {
+            match chunk_results.next().expect("chunk result count matches") {
+                ReadOutcome::Present {
+                    data,
+                    version,
+                    size_bytes,
+                    ..
+                } => {
+                    dependencies.push(ManifestObject::present(
+                        key,
+                        ObjectRole::Coordinate,
+                        size_bytes,
+                        version,
+                    )?);
+                    Ok(data)
+                }
+                ReadOutcome::Absent => Err(ZarrzuelaError::corrupt_data(format!(
+                    "ERA5 coordinate chunk '{key}' is missing"
+                ))),
+            }
+        };
+
+        // Decode selected `time` chunks first, then spatial/level chunks from the phase-2 batch,
+        // releasing the `take_chunk` borrow before any fallback fetch touches `dependencies`.
+        let (step, epoch) = parse_time_desc_cf(&time_desc)?;
+        let time_decoder = ZarrsDecoder::new(&time_desc)?;
+        let mut sparse_time: BTreeMap<u64, Vec<DateTime<Utc>>> = BTreeMap::new();
+        for &cid in &time_chunk_indices {
+            let key = time_desc.chunk_object_key(&[cid])?;
+            let raw = take_chunk(&key)?;
+            let decoded = decode_time_chunk(&time_desc, &time_decoder, &raw, cid, step, epoch, memory)?;
+            let start_idx = cid * time_desc.chunk_shape[0];
+            sparse_time.insert(start_idx, decoded);
+        }
+
+        let latitude = if let Some(d) = &lat_desc {
+            let vals = decode_coord_chunks(d, lat_chunk_count, memory, &mut take_chunk)?;
+            CoordinateAxis::new(scalars_to_f64(&vals, "latitude")?)?
+        } else {
+            // Index-mode queries do not emit latitude/longitude columns or resolve spatial coords.
+            CoordinateAxis::new(vec![0.0])?
+        };
+        let longitude = if let Some(d) = &lon_desc {
+            let vals = decode_coord_chunks(d, lon_chunk_count, memory, &mut take_chunk)?;
+            LongitudeAxis::new(scalars_to_f64(&vals, "longitude")?)?
+        } else {
+            LongitudeAxis::new(vec![0.0])?
+        };
+        let level = if let Some(d) = &lvl_desc {
+            let vals = decode_coord_chunks(d, lvl_chunk_count, memory, &mut take_chunk)?;
+            Some(CoordinateAxis::new(scalars_to_f64(&vals, "level")?)?)
+        } else {
+            None
+        };
+        drop(take_chunk);
+
+        // For coordinate-mode `time_range` with sparse chunks, verify the bracket covers [start, stop).
+        // If non-hourly or unexpected offsets mean the bracket does not enclose the range, fetch
+        // any missing chunks for exact resolution.
+        if let Some(req) = request
+            && let Some(tr) = req.time_range
+            && time_chunk_indices.len() < time_desc.outer_grid_shape[0] as usize
+        {
+            let total_chunks = time_desc.outer_grid_shape[0];
+            let need_more = !sparse_chunks_cover_time_range(&sparse_time, &time_desc, tr.start, tr.stop);
+            if need_more {
+                let mut extra_cids: Vec<u64> = Vec::new();
+                for cid in 0..total_chunks {
+                    let start_idx = cid * time_desc.chunk_shape[0];
+                    if !sparse_time.contains_key(&start_idx) {
+                        extra_cids.push(cid);
+                    }
+                }
+                let extra_tasks: Vec<(String, ObjectRole, bool)> = extra_cids
+                    .iter()
+                    .map(|&cid| {
+                        Ok((
+                            time_desc.chunk_object_key(&[cid])?,
+                            ObjectRole::Coordinate,
+                            true,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, ZarrzuelaError>>()?;
+                let extra_res =
+                    fetch_objects_parallel(&store, scope, cancel, pinned_versions, &extra_tasks)?;
+                for ((&cid, (key, _, _)), outcome) in
+                    extra_cids.iter().zip(extra_tasks.iter()).zip(extra_res)
+                {
+                    let raw = match outcome {
+                        ReadOutcome::Present {
+                            data,
+                            version,
+                            size_bytes,
+                            ..
+                        } => {
+                            dependencies.push(ManifestObject::present(
+                                key,
+                                ObjectRole::Coordinate,
+                                size_bytes,
+                                version,
+                            )?);
+                            data
+                        }
+                        ReadOutcome::Absent => {
+                            return Err(ZarrzuelaError::corrupt_data(format!(
+                                "ERA5 coordinate chunk '{key}' is missing"
+                            )));
+                        }
+                    };
+                    let decoded =
+                        decode_time_chunk(&time_desc, &time_decoder, &raw, cid, step, epoch, memory)?;
+                    sparse_time.insert(cid * time_desc.chunk_shape[0], decoded);
+                }
+            }
+        }
+
+        let total_time_len = usize::try_from(time_desc.shape[0])
+            .map_err(|_| ZarrzuelaError::corrupt_data("coordinate array length overflow"))?;
+        let time = if sparse_time.len() == time_desc.outer_grid_shape[0] as usize {
+            let mut all_times = Vec::with_capacity(total_time_len);
+            for (_, mut vals) in sparse_time {
+                all_times.append(&mut vals);
+            }
+            Era5TimeAxis::new(all_times)?
+        } else {
+            Era5TimeAxis::from_sparse_chunks(total_time_len, sparse_time)?
         };
 
         Ok(Era5Coordinates {
@@ -736,58 +1006,95 @@ fn add_cf_offset(
         .ok_or_else(|| ZarrzuelaError::corrupt_data("CF timestamp overflow"))
 }
 
-fn read_v2_coord_array(
+fn fetch_objects_parallel(
     store: &Arc<dyn ObjectStore>,
     scope: &AccessScope,
     cancel: &CancelToken,
-    memory: &MemoryPool,
-    name: &str,
     pinned_versions: &BTreeMap<String, VersionPin>,
-    dependencies: &mut Vec<ManifestObject>,
-) -> Result<(ArrayDescriptor, Vec<TypedScalar>), ZarrzuelaError> {
-    let zarray_key = format!("{name}/.zarray");
-    let zarray_json = read_required_utf8(
-        store,
-        scope,
-        cancel,
-        &zarray_key,
-        ObjectRole::Metadata,
-        pinned_versions,
-        dependencies,
-    )?;
-
-    let zattrs_key = format!("{name}/.zattrs");
-    let zattrs_pin = pinned_versions
-        .get(&zattrs_key)
-        .cloned()
-        .unwrap_or(VersionPin::Any);
-    let zattrs_req = ReadRequest {
-        scope: scope.clone(),
-        key: zattrs_key.clone(),
-        role: ObjectRole::Metadata,
-        pin: zattrs_pin,
-        cancel: cancel.clone(),
-    };
-    let zattrs_json = match store.get_object(&zattrs_req)? {
-        ReadOutcome::Present {
-            data,
-            version,
-            size_bytes,
-            ..
-        } => {
-            dependencies.push(ManifestObject::present(
-                zattrs_key,
-                ObjectRole::Metadata,
-                size_bytes,
-                version,
-            )?);
-            Some(String::from_utf8(data).map_err(|e| {
-                ZarrzuelaError::corrupt_data(format!("coordinate .zattrs not UTF-8: {e}"))
-            })?)
+    tasks: &[(String, ObjectRole, bool)],
+) -> Result<Vec<ReadOutcome<Vec<u8>>>, ZarrzuelaError> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if tasks.len() == 1 || store.backend() != crate::store::identity::StoreBackend::Gcs {
+        let mut out = Vec::with_capacity(tasks.len());
+        for (key, role, _) in tasks {
+            let pin = pinned_versions.get(key).cloned().unwrap_or(VersionPin::Any);
+            let req = ReadRequest {
+                scope: scope.clone(),
+                key: key.clone(),
+                role: *role,
+                pin,
+                cancel: cancel.clone(),
+            };
+            out.push(store.get_object(&req)?);
         }
-        ReadOutcome::Absent => None,
-    };
+        return Ok(out);
+    }
 
+    let worker_count = tasks.len().min(8);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<Result<ReadOutcome<Vec<u8>>, ZarrzuelaError>>>> =
+        std::sync::Mutex::new((0..tasks.len()).map(|_| None).collect());
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| {
+                loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if i >= tasks.len() {
+                        break;
+                    }
+                    let (key, role, _) = &tasks[i];
+                    let pin = pinned_versions.get(key).cloned().unwrap_or(VersionPin::Any);
+                    let req = ReadRequest {
+                        scope: scope.clone(),
+                        key: key.clone(),
+                        role: *role,
+                        pin,
+                        cancel: cancel.clone(),
+                    };
+                    let res = store.get_object(&req);
+                    let mut guard = results
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard[i] = Some(res);
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(tasks.len());
+    let mut guard = results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for slot in guard.drain(..) {
+        out.push(slot.expect("every parallel fetch task produced a result")?);
+    }
+    Ok(out)
+}
+
+fn parse_coord_descriptor(
+    name: &str,
+    meta_by_key: &mut BTreeMap<String, Option<Vec<u8>>>,
+) -> Result<ArrayDescriptor, ZarrzuelaError> {
+    let zarray_key = format!("{name}/.zarray");
+    let zattrs_key = format!("{name}/.zattrs");
+    let zarray_bytes = meta_by_key
+        .remove(&zarray_key)
+        .flatten()
+        .ok_or_else(|| {
+            ZarrzuelaError::unknown_source(format!("required metadata object '{zarray_key}' not found"))
+        })?;
+    let zarray_json = String::from_utf8(zarray_bytes)
+        .map_err(|e| ZarrzuelaError::corrupt_data(format!("{zarray_key} not UTF-8: {e}")))?;
+    let zattrs_json = match meta_by_key.remove(&zattrs_key).flatten() {
+        Some(bytes) => Some(
+            String::from_utf8(bytes)
+                .map_err(|e| ZarrzuelaError::corrupt_data(format!("coordinate .zattrs not UTF-8: {e}")))?,
+        ),
+        None => None,
+    };
     let desc = ArrayDescriptor::from_v2(
         ArrayPath::parse(name)?,
         &zarray_json,
@@ -799,89 +1106,154 @@ fn read_v2_coord_array(
             desc.rank()
         )));
     }
-    let total = usize::try_from(desc.shape[0])
-        .map_err(|_| ZarrzuelaError::corrupt_data("coordinate array length overflow"))?;
-    let mut values = Vec::with_capacity(total);
-    let decoder = ZarrsDecoder::new(&desc)?;
-
-    for chunk_idx in 0..desc.outer_grid_shape[0] {
-        let key = desc.chunk_object_key(&[chunk_idx])?;
-        let pin = pinned_versions.get(&key).cloned().unwrap_or(VersionPin::Any);
-        let req = ReadRequest {
-            scope: scope.clone(),
-            key: key.clone(),
-            role: ObjectRole::Coordinate,
-            pin,
-            cancel: cancel.clone(),
-        };
-        let unit = match store.get_object(&req)? {
-            ReadOutcome::Present {
-                data,
-                version,
-                size_bytes,
-                ..
-            } => {
-                dependencies.push(ManifestObject::present(
-                    key,
-                    ObjectRole::Coordinate,
-                    size_bytes,
-                    version,
-                )?);
-                decoder.decode_full_chunk(&desc, &data, memory)?
-            }
-            ReadOutcome::Absent => {
-                return Err(ZarrzuelaError::corrupt_data(format!(
-                    "ERA5 coordinate chunk '{key}' is missing"
-                )));
-            }
-        };
-        let ext = desc.clipped_outer_extent(&[chunk_idx])?[0];
-        for local_i in 0..ext.valid_len {
-            values.push(extract_value(&unit, &desc, &[local_i])?);
-        }
-    }
-
-    Ok((desc, values))
+    Ok(desc)
 }
 
-fn read_required_utf8(
-    store: &Arc<dyn ObjectStore>,
-    scope: &AccessScope,
-    cancel: &CancelToken,
-    key: &str,
-    role: ObjectRole,
+fn select_needed_time_chunks(
+    time_desc: &ArrayDescriptor,
+    request: Option<&ScanRequest>,
     pinned_versions: &BTreeMap<String, VersionPin>,
-    dependencies: &mut Vec<ManifestObject>,
-) -> Result<String, ZarrzuelaError> {
-    let pin = pinned_versions.get(key).cloned().unwrap_or(VersionPin::Any);
-    let req = ReadRequest {
-        scope: scope.clone(),
-        key: key.to_owned(),
-        role,
-        pin,
-        cancel: cancel.clone(),
-    };
-    match store.get_object(&req)? {
-        ReadOutcome::Present {
-            data,
-            version,
-            size_bytes,
-            ..
-        } => {
-            dependencies.push(ManifestObject::present(key, role, size_bytes, version)?);
-            String::from_utf8(data)
-                .map_err(|e| ZarrzuelaError::corrupt_data(format!("{key} not UTF-8: {e}")))
-        }
-        ReadOutcome::Absent => Err(ZarrzuelaError::unknown_source(format!(
-            "required metadata object '{key}' not found"
-        ))),
+) -> Result<Vec<u64>, ZarrzuelaError> {
+    let total_chunks = time_desc.outer_grid_shape[0];
+    if total_chunks <= 1 {
+        return Ok((0..total_chunks).collect());
     }
+    // If a replay manifest is active, only fetch the time chunks explicitly pinned by it
+    // (never probe unpinned chunks).
+    if !pinned_versions.is_empty() {
+        let mut pinned_cids = Vec::new();
+        for cid in 0..total_chunks {
+            let key = time_desc.chunk_object_key(&[cid])?;
+            if pinned_versions.contains_key(&key) {
+                pinned_cids.push(cid);
+            }
+        }
+        if !pinned_cids.is_empty() {
+            return Ok(pinned_cids);
+        }
+    }
+
+    let Some(req) = request else {
+        return Ok((0..total_chunks).collect());
+    };
+    let chunk_len = time_desc.chunk_shape[0].max(1);
+    let shape_len = time_desc.shape[0];
+
+    if !req.is_coordinate_mode() {
+        let mut cids = std::collections::BTreeSet::new();
+        if let Some(time_slice) = req.slices.get("time") {
+            let s = time_slice.start.max(0) as u64;
+            let e = (time_slice.stop.max(0) as u64).min(shape_len);
+            if e > s {
+                let first_c = s / chunk_len;
+                let last_c = (e - 1) / chunk_len;
+                for cid in first_c..=last_c.min(total_chunks - 1) {
+                    cids.insert(cid);
+                }
+            }
+        } else if let Some(ps) = &req.point_selection
+            && let Some(pos) = ps.axes.iter().position(|a| a == "time")
+        {
+            for tuple in &ps.points {
+                if let Ok(idx) = u64::try_from(tuple[pos])
+                    && idx < shape_len
+                {
+                    cids.insert((idx / chunk_len).min(total_chunks - 1));
+                }
+            }
+        }
+        if !cids.is_empty() {
+            return Ok(cids.into_iter().collect());
+        }
+        return Ok((0..total_chunks).collect());
+    }
+
+    // Coordinate mode: estimate the exact chunk bracket for hourly CF units since epoch
+    // (1 hour/index; handles both offset=0 stores and ARCO ERA5 starting at 1940-01-01).
+    if let Some(tr) = req.time_range
+        && let Ok((CfTimeStep::Hours, epoch)) = parse_time_desc_cf(time_desc)
+    {
+        let mut cids = std::collections::BTreeSet::new();
+        let h_start = (tr.start - epoch).num_hours();
+        let h_stop = (tr.stop - epoch).num_hours();
+        // If shape spans ~1900-2050 (>1.1M hours) with 1900-01-01 epoch, offset=index directly;
+        // otherwise also check 1940-01-01 start offset (350,640 hours after 1900-01-01).
+        let bases: &[i64] = if epoch.timestamp() == -2_208_988_800 && shape_len > 1_100_000 {
+            &[0_i64]
+        } else {
+            &[0_i64, 350_640_i64]
+        };
+        for &base in bases {
+            let est_s = (h_start - base).max(0) as u64;
+            let est_e = (h_stop - base).max(0) as u64;
+            if est_s < shape_len {
+                let first_c = est_s / chunk_len;
+                let last_c = (est_e.min(shape_len.saturating_sub(1)) / chunk_len).min(total_chunks - 1);
+                for cid in first_c..=last_c {
+                    cids.insert(cid);
+                }
+            }
+        }
+        if !cids.is_empty() && cids.len() < total_chunks as usize {
+            return Ok(cids.into_iter().collect());
+        }
+    }
+
+    Ok((0..total_chunks).collect())
 }
 
-fn decode_time_axis(
-    desc: &ArrayDescriptor,
-    scalars: &[TypedScalar],
-) -> Result<Era5TimeAxis, ZarrzuelaError> {
+fn sparse_chunks_cover_time_range(
+    sparse: &BTreeMap<u64, Vec<DateTime<Utc>>>,
+    time_desc: &ArrayDescriptor,
+    start: DateTime<Utc>,
+    stop: DateTime<Utc>,
+) -> bool {
+    if sparse.is_empty() {
+        return false;
+    }
+    let chunk_len = time_desc.chunk_shape[0].max(1);
+    let shape_len = time_desc.shape[0];
+    // Find chunks containing `start` and `stop`, and require every chunk between them is loaded.
+    let mut start_chunk_covered = false;
+    let mut stop_chunk_covered = false;
+    let mut min_needed: Option<u64> = None;
+    let mut max_needed: Option<u64> = None;
+
+    for (&c_start, vals) in sparse {
+        let Some(&first_t) = vals.first() else { continue };
+        let Some(&last_t) = vals.last() else { continue };
+        let c_end = c_start + vals.len() as u64;
+        if (first_t <= start || c_start == 0) && (last_t >= start || c_end == shape_len) {
+            start_chunk_covered = true;
+            min_needed = Some(min_needed.map_or(c_start, |m| m.min(c_start)));
+        }
+        if (first_t <= stop || c_start == 0) && (last_t >= stop || c_end == shape_len) {
+            stop_chunk_covered = true;
+            max_needed = Some(max_needed.map_or(c_start, |m| m.max(c_start)));
+        }
+    }
+    if !(start_chunk_covered && stop_chunk_covered) {
+        return false;
+    }
+    let (Some(lo), Some(hi)) = (min_needed, max_needed) else {
+        return false;
+    };
+    let mut cur = lo;
+    while cur <= hi {
+        if !sparse.contains_key(&cur) {
+            return false;
+        }
+        cur = cur.saturating_add(chunk_len);
+    }
+    true
+}
+
+fn parse_time_desc_cf(desc: &ArrayDescriptor) -> Result<(CfTimeStep, DateTime<Utc>), ZarrzuelaError> {
+    if desc.dtype == DType::Float32 || desc.dtype == DType::Float64 {
+        return Err(ZarrzuelaError::unsupported_layout(
+            "floating ERA5 time coordinates are unsupported",
+        ));
+    }
     let attrs: Value = match &desc.raw_attrs_json {
         Some(raw) => serde_json::from_str(raw).map_err(|e| {
             ZarrzuelaError::corrupt_data(format!("invalid time .zattrs JSON: {e}"))
@@ -897,18 +1269,33 @@ fn decode_time_axis(
         .and_then(Value::as_str)
         .ok_or_else(|| ZarrzuelaError::corrupt_data("ERA5 time coordinate missing 'units'"))?;
     let calendar = attrs.get("calendar").and_then(Value::as_str);
+    validate_cf_calendar(calendar)?;
+    parse_cf_time_units(units)
+}
 
-    let mut offsets = Vec::with_capacity(scalars.len());
-    for s in scalars {
-        let v = match s {
-            TypedScalar::Int8(x) => i64::from(*x),
-            TypedScalar::Int16(x) => i64::from(*x),
-            TypedScalar::Int32(x) => i64::from(*x),
-            TypedScalar::Int64(x) => *x,
-            TypedScalar::UInt8(x) => i64::from(*x),
-            TypedScalar::UInt16(x) => i64::from(*x),
-            TypedScalar::UInt32(x) => i64::from(*x),
-            TypedScalar::UInt64(x) => i64::try_from(*x)
+fn decode_time_chunk(
+    desc: &ArrayDescriptor,
+    decoder: &ZarrsDecoder,
+    raw: &[u8],
+    chunk_idx: u64,
+    step: CfTimeStep,
+    epoch: DateTime<Utc>,
+    memory: &MemoryPool,
+) -> Result<Vec<DateTime<Utc>>, ZarrzuelaError> {
+    let unit = decoder.decode_full_chunk(desc, raw, memory)?;
+    let ext = desc.clipped_outer_extent(&[chunk_idx])?[0];
+    let mut times = Vec::with_capacity(ext.valid_len as usize);
+    for local_i in 0..ext.valid_len {
+        let s = extract_value(&unit, desc, &[local_i])?;
+        let offset = match s {
+            TypedScalar::Int8(x) => i64::from(x),
+            TypedScalar::Int16(x) => i64::from(x),
+            TypedScalar::Int32(x) => i64::from(x),
+            TypedScalar::Int64(x) => x,
+            TypedScalar::UInt8(x) => i64::from(x),
+            TypedScalar::UInt16(x) => i64::from(x),
+            TypedScalar::UInt32(x) => i64::from(x),
+            TypedScalar::UInt64(x) => i64::try_from(x)
                 .map_err(|_| ZarrzuelaError::corrupt_data("time offset exceeds i64"))?,
             _ => {
                 return Err(ZarrzuelaError::unsupported_layout(format!(
@@ -917,14 +1304,31 @@ fn decode_time_axis(
                 )));
             }
         };
-        offsets.push(v);
+        times.push(add_cf_offset(epoch, step, offset)?);
     }
-    if desc.dtype == DType::Float32 || desc.dtype == DType::Float64 {
-        return Err(ZarrzuelaError::unsupported_layout(
-            "floating ERA5 time coordinates are unsupported",
-        ));
+    Ok(times)
+}
+
+fn decode_coord_chunks(
+    desc: &ArrayDescriptor,
+    chunk_count: u64,
+    memory: &MemoryPool,
+    take_chunk: &mut impl FnMut(&str) -> Result<Vec<u8>, ZarrzuelaError>,
+) -> Result<Vec<TypedScalar>, ZarrzuelaError> {
+    let total = usize::try_from(desc.shape[0])
+        .map_err(|_| ZarrzuelaError::corrupt_data("coordinate array length overflow"))?;
+    let mut values = Vec::with_capacity(total);
+    let decoder = ZarrsDecoder::new(desc)?;
+    for cid in 0..chunk_count {
+        let key = desc.chunk_object_key(&[cid])?;
+        let raw = take_chunk(&key)?;
+        let unit = decoder.decode_full_chunk(desc, &raw, memory)?;
+        let ext = desc.clipped_outer_extent(&[cid])?[0];
+        for local_i in 0..ext.valid_len {
+            values.push(extract_value(&unit, desc, &[local_i])?);
+        }
     }
-    Era5TimeAxis::from_cf_offsets(&offsets, units, calendar)
+    Ok(values)
 }
 
 fn scalars_to_f64(scalars: &[TypedScalar], axis_name: &str) -> Result<Vec<f64>, ZarrzuelaError> {
