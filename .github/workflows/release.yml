@@ -931,6 +931,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.release-manifest.outputs.bundle_id }}
           path: assets
+          merge-multiple: true
 
       - name: Verify existing draft assets and upload only missing ones
         if: steps.resolve.outputs.draft == 'true'
@@ -984,6 +985,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.release-manifest.outputs.bundle_id }}
           path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
 
       - name: Download exact draft assets by release ID
         if: needs.discover-matrix.outputs.publish == 'true'
