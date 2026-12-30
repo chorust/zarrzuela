@@ -5,7 +5,7 @@ on:
     branches:
       - main
     tags:
-      - "v*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
   pull_request:
     branches:
       - main
@@ -17,7 +17,7 @@ on:
         default: ""
         type: string
       run_online_gates:
-        description: "Run both live gates and package all versions (main or v* tags only)"
+        description: "Run both live gates, package all versions, and smoke-test archives without publishing (main or matching version tags only)"
         required: false
         default: false
         type: boolean
@@ -42,24 +42,30 @@ jobs:
       rust_channel: ${{ steps.resolve.outputs.rust_channel }}
       rust_components: ${{ steps.resolve.outputs.rust_components }}
       extension_version: ${{ steps.resolve.outputs.extension_version }}
-      entry_count: ${{ steps.resolve.outputs.entry_count }}
       release: ${{ steps.resolve.outputs.release }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      commit: ${{ steps.resolve.outputs.commit }}
     steps:
-      - name: Checkout repository
+      - name: Checkout event revision
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Resolve matrix from duckdb-runtimes.json and rust-toolchain.toml
+      - name: Resolve matrix and verify the release tag
         id: resolve
         shell: bash
         env:
           VERSION_FILTER: ${{ inputs.duckdb_version || '' }}
-          RELEASE: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.run_online_gates) }}
+          PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+          LIVE_GATES: ${{ github.event_name == 'workflow_dispatch' && inputs.run_online_gates }}
         run: |
           python3 - <<'PY'
           import json
           import os
           import pathlib
           import re
+          import subprocess
           import tomllib
 
           repo = pathlib.Path(".")
@@ -78,6 +84,27 @@ jobs:
           if not m:
               raise SystemExit("Could not parse EXTENSION_VERSION from extension_config.cmake")
           extension_version = m.group(1)
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", extension_version):
+              raise SystemExit(f"Invalid release version: {extension_version!r}")
+
+          ref = os.environ["GITHUB_REF"]
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          event_commit = subprocess.check_output(
+              ["git", "rev-parse", f'{os.environ["GITHUB_SHA"]}^{{commit}}'], text=True,
+          ).strip()
+          if commit != event_commit:
+              raise SystemExit(f"Checkout {commit} differs from event commit {event_commit}")
+          if ref.startswith("refs/tags/") and ref != f"refs/tags/v{extension_version}":
+              raise SystemExit(f"Tag {ref} must match extension version v{extension_version}")
+
+          publish = os.environ["PUBLISH"] == "true"
+          release = publish or os.environ["LIVE_GATES"] == "true"
+          if publish:
+              event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+              if not event.get("created") or event.get("deleted"):
+                  raise SystemExit("A release requires creation of a new tag, not a tag move or deletion")
+          if release and not (ref == "refs/heads/main" or ref == f"refs/tags/v{extension_version}"):
+              raise SystemExit("Live release gates require main or the matching version tag")
 
           runner_map = {
               "linux_arm64": "ubuntu-24.04-arm",
@@ -87,11 +114,8 @@ jobs:
           }
 
           version_filter = os.environ.get("VERSION_FILTER", "").strip().lstrip("v")
-          release = os.environ["RELEASE"] == "true"
           if release and version_filter:
               raise SystemExit("Release requires the complete DuckDB matrix. Clear the version filter.")
-          if release and not (os.environ["GITHUB_REF"] == "refs/heads/main" or os.environ["GITHUB_REF"].startswith("refs/tags/v")):
-              raise SystemExit("Live release gates require main or a v* tag")
           include = []
           for version, rt in sorted(manifest.get("runtimes", {}).items()):
               if version_filter and version != version_filter:
@@ -141,8 +165,9 @@ jobs:
               fh.write(f"rust_channel={rust_channel}\n")
               fh.write(f"rust_components={rust_components}\n")
               fh.write(f"extension_version={extension_version}\n")
-              fh.write(f"entry_count={len(include)}\n")
-              fh.write(f"release={os.environ['RELEASE']}\n")
+              fh.write(f"release={str(release).lower()}\n")
+              fh.write(f"publish={str(publish).lower()}\n")
+              fh.write(f"commit={commit}\n")
 
           print(f"Resolved {len(include)} matrix target(s) for extension v{extension_version} (Rust {rust_channel}):")
           for item in include:
@@ -170,8 +195,11 @@ jobs:
       SOURCE_COMMIT: ${{ matrix.source_commit }}
       LANE: ${{ matrix.lane }}
     steps:
-      - name: Checkout repository
+      - name: Checkout validated revision
         uses: actions/checkout@v4
+        with: &checkout_revision
+          ref: ${{ needs.discover-matrix.outputs.commit }}
+          persist-credentials: false
 
       - name: Install native build and ELF inspection tools
         if: runner.os == 'Linux'
@@ -666,10 +694,12 @@ jobs:
     if: needs.discover-matrix.outputs.release == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix: ${{ fromJson(needs.discover-matrix.outputs.matrix) }}
     env: *target_env
     steps:
       - uses: actions/checkout@v4
+        with: *checkout_revision
       - name: Restore verified binary
         id: verified
         uses: actions/cache/restore@v4
@@ -688,9 +718,7 @@ jobs:
 
           install -m 0755 "build/${DUCKDB_VERSION}/zarrzuela.duckdb_extension" "${PKG_DIR}/zarrzuela.duckdb_extension"
           install -m 0644 "sql/install.sql" "${PKG_DIR}/install.sql"
-          if [[ -f LICENSE ]]; then
-            install -m 0644 "LICENSE" "${PKG_DIR}/LICENSE"
-          fi
+          install -m 0644 "LICENSE" "${PKG_DIR}/LICENSE"
 
           python3 - <<'PY'
           import hashlib
@@ -797,89 +825,241 @@ jobs:
           name: zarrzuela-${{ matrix.duckdb_version }}-${{ matrix.duckdb_platform }}
           path: dist/${{ matrix.duckdb_version }}/${{ matrix.duckdb_platform }}/
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
 
   release-manifest:
-    name: Assemble combined checksum manifest
+    name: Assemble final release archives and checksums
     needs: [discover-matrix, package]
     runs-on: ubuntu-24.04
+    outputs:
+      assets: ${{ steps.bundle.outputs.assets }}
+      bundle_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
+      - uses: actions/checkout@v4
+        with: *checkout_revision
+
       - name: Download all staged release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: zarrzuela-*
+          pattern: zarrzuela-[0-9]*-*
           path: dist_raw
-          merge-multiple: false
 
-      - name: Consolidate and verify SHA256SUMS.txt and RELEASE_MANIFEST.json
+      - name: Produce the release bundle
+        id: bundle
         shell: bash
         env:
-          EXPECTED_COUNT: ${{ needs.discover-matrix.outputs.entry_count }}
+          MATRIX: ${{ needs.discover-matrix.outputs.matrix }}
           EXTENSION_VERSION: ${{ needs.discover-matrix.outputs.extension_version }}
         run: |
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          import pathlib
-          import shutil
-
-          raw_root = pathlib.Path("dist_raw")
-          out_root = pathlib.Path("dist_bundle")
-          out_root.mkdir(parents=True, exist_ok=True)
-
-          meta_files = sorted(raw_root.rglob("metadata.json"))
-          expected_count = int(os.environ["EXPECTED_COUNT"])
-          if len(meta_files) != expected_count:
-              raise SystemExit(
-                  f"Expected {expected_count} staged artifacts, found {len(meta_files)}: {meta_files}"
-              )
-
-          checksum_lines = []
-          entries = []
-          for meta_path in meta_files:
-              src_dir = meta_path.parent
-              meta = json.loads(meta_path.read_text(encoding="utf-8"))
-              dst_dir = out_root / meta["duckdb_version"] / meta["platform"]
-              dst_dir.mkdir(parents=True, exist_ok=True)
-              for f in sorted(src_dir.iterdir()):
-                  if f.is_file():
-                      shutil.copy2(f, dst_dir / f.name)
-              ext_file = dst_dir / meta["artifact"]
-              actual_sha = hashlib.sha256(ext_file.read_bytes()).hexdigest()
-              if actual_sha != meta["artifact_sha256"]:
-                  raise SystemExit(
-                      f"Checksum mismatch for {ext_file}: expected {meta['artifact_sha256']}, got {actual_sha}"
-                  )
-              for f in sorted(dst_dir.iterdir()):
-                  if f.is_file() and f.name != "SHA256SUMS":
-                      rel = f.relative_to(out_root).as_posix()
-                      digest = hashlib.sha256(f.read_bytes()).hexdigest()
-                      checksum_lines.append(f"{digest}  {rel}")
-              entries.append(meta)
-
-          checksum_lines.sort(key=lambda line: line.split("  ", 1)[1])
-          (out_root / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
-          manifest = {
-              "extension": "zarrzuela",
-              "extension_version": os.environ["EXTENSION_VERSION"],
-              "artifact_count": len(entries),
-              "artifacts": sorted(entries, key=lambda e: (e["duckdb_version"], e["platform"])),
-          }
-          (out_root / "RELEASE_MANIFEST.json").write_text(
-              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-          )
-          print(f"Consolidated {len(entries)} artifacts and {len(checksum_lines)} checksums.")
-          PY
-          (
-            cd dist_bundle
-            sha256sum -c SHA256SUMS.txt
-          )
+          assets=$(python3 scripts/release-bundle.py dist_raw dist_bundle "$EXTENSION_VERSION" "$MATRIX")
+          printf 'assets=%s\n' "$assets" >> "$GITHUB_OUTPUT"
 
       - name: Upload combined release bundle
+        id: upload
         uses: actions/upload-artifact@v4
         with:
           name: zarrzuela-release-bundle-${{ needs.discover-matrix.outputs.extension_version }}
           path: dist_bundle/
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
+
+  stage-draft:
+    name: Upload final assets to a draft release
+    needs: [discover-matrix, release-manifest]
+    if: needs.discover-matrix.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env: &publish_env
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: v${{ needs.discover-matrix.outputs.extension_version }}
+      VERIFIED_COMMIT: ${{ needs.discover-matrix.outputs.commit }}
+      EXPECTED_ASSETS: ${{ needs.release-manifest.outputs.assets }}
+    outputs:
+      draft: ${{ steps.resolve.outputs.draft }}
+      release_id: ${{ steps.resolve.outputs.release_id }}
+    steps:
+      - name: Verify the remote tag still points at the checked revision
+        shell: bash
+        run: &verify_tag |
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+          refs=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF" "$GITHUB_REF^{}")
+          target=$(awk -v ref="$GITHUB_REF" '$2 == ref {sha=$1} $2 == ref "^{}" {peeled=$1} END {print peeled ? peeled : sha}' <<< "$refs")
+          if [[ "$target" != "$VERIFIED_COMMIT" ]]; then
+            echo "Release tag points at $target, expected $VERIFIED_COMMIT" >&2
+            exit 1
+          fi
+
+      - name: Find or create a draft without changing any existing assets
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          matches=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$RELEASE_TAG" 'flatten | map(select(.tag_name == $tag))')
+          case $(jq 'length' <<< "$matches") in
+            0)
+              gh release create "$RELEASE_TAG" --draft --verify-tag --target "$VERIFIED_COMMIT" \
+                --title "$RELEASE_TAG" --generate-notes
+              release=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft,targetCommitish)
+              jq -e --arg commit "$VERIFIED_COMMIT" '.isDraft and .targetCommitish == $commit' <<< "$release" >/dev/null
+              release_id=$(jq -er '.databaseId' <<< "$release")
+              draft=true
+              ;;
+            1)
+              release_id=$(jq -er '.[0].id' <<< "$matches")
+              draft=$(jq -r '.[0].draft' <<< "$matches")
+              if [[ "$draft" == true ]]; then
+                jq -e --arg commit "$VERIFIED_COMMIT" '.[0].target_commitish == $commit' <<< "$matches" >/dev/null
+              else
+                echo "Release $RELEASE_TAG already published; leaving it unchanged."
+              fi
+              ;;
+            *)
+              echo "Multiple releases found for $RELEASE_TAG; refusing to mutate any." >&2
+              exit 1
+              ;;
+          esac
+          printf 'draft=%s\nrelease_id=%s\n' "$draft" "$release_id" >> "$GITHUB_OUTPUT"
+
+      - name: Download combined bundle
+        if: steps.resolve.outputs.draft == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.release-manifest.outputs.bundle_id }}
+          path: assets
+
+      - name: Verify existing draft assets and upload only missing ones
+        if: steps.resolve.outputs.draft == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.resolve.outputs.release_id }}
+        run: |
+          release=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID")
+          jq -e --arg tag "$RELEASE_TAG" --arg commit "$VERIFIED_COMMIT" --argjson assets "$EXPECTED_ASSETS" '
+            .draft and .tag_name == $tag and .target_commitish == $commit
+            and all(.assets[]; .state == "uploaded" and .digest != null and .digest == $assets[.name])
+          ' <<< "$release" >/dev/null
+          missing=$(jq -r --argjson assets "$EXPECTED_ASSETS" '($assets | keys) - [.assets[].name] | .[]' <<< "$release")
+          cd assets
+          jq -r 'to_entries[] | "\(.value | ltrimstr("sha256:"))  \(.key)"' <<< "$EXPECTED_ASSETS" |
+            sha256sum --strict --check
+          if [[ -n "$missing" ]]; then
+            mapfile -t paths <<< "$missing"
+            gh release upload "$RELEASE_TAG" "${paths[@]}"
+          fi
+
+  archive-smoke:
+    name: Install and load final archive on DuckDB ${{ matrix.duckdb_version }} (${{ matrix.duckdb_platform }})
+    needs: [discover-matrix, release-manifest, stage-draft]
+    if: >-
+      !cancelled() && needs.release-manifest.result == 'success' &&
+      (needs.discover-matrix.outputs.publish == 'false' ||
+       (needs.stage-draft.result == 'success' && needs.stage-draft.outputs.draft == 'true'))
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover-matrix.outputs.matrix) }}
+    env:
+      DUCKDB_VERSION: ${{ matrix.duckdb_version }}
+      DUCKDB_PLATFORM: ${{ matrix.duckdb_platform }}
+      EXTENSION_VERSION: ${{ needs.discover-matrix.outputs.extension_version }}
+      RELEASE_TAG: v${{ needs.discover-matrix.outputs.extension_version }}
+      EXPECTED_ASSETS: ${{ needs.release-manifest.outputs.assets }}
+    steps:
+      - uses: actions/checkout@v4
+        with: *checkout_revision
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Download combined bundle for a manual run
+        if: needs.discover-matrix.outputs.publish == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.release-manifest.outputs.bundle_id }}
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download exact draft assets by release ID
+        if: needs.discover-matrix.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.stage-draft.outputs.release_id }}
+        run: |
+          archive="zarrzuela-${EXTENSION_VERSION}-duckdb${DUCKDB_VERSION}-${DUCKDB_PLATFORM}.tar.gz"
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          jq -e --arg tag "$RELEASE_TAG" '.draft and .tag_name == $tag' <<< "$release" >/dev/null
+          mkdir "$RUNNER_TEMP/release-assets"
+          for name in "$archive" ARCHIVE_SHA256SUMS.txt; do
+            id=$(jq -er --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .id' <<< "$release")
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" \
+              > "$RUNNER_TEMP/release-assets/$name"
+          done
+
+      - name: Verify downloaded bytes and smoke-test the installer
+        shell: bash
+        run: |
+          archive="zarrzuela-${EXTENSION_VERSION}-duckdb${DUCKDB_VERSION}-${DUCKDB_PLATFORM}.tar.gz"
+          (
+            cd "$RUNNER_TEMP/release-assets"
+            for name in "$archive" ARCHIVE_SHA256SUMS.txt; do
+              digest=$(jq -er --arg name "$name" '.[$name] | ltrimstr("sha256:")' <<< "$EXPECTED_ASSETS")
+              printf '%s  %s\n' "$digest" "$name" | shasum -a 256 --check
+            done
+          )
+          python3 scripts/release-smoke.py --duckdb-version "$DUCKDB_VERSION" --platform "$DUCKDB_PLATFORM" \
+            --release "$RELEASE_TAG" --asset-dir "$RUNNER_TEMP/release-assets"
+
+  publish:
+    name: Publish the verified draft
+    needs: [discover-matrix, release-manifest, stage-draft, archive-smoke]
+    if: needs.discover-matrix.outputs.publish == 'true' && needs.stage-draft.outputs.draft == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env: *publish_env
+    steps:
+      - name: Verify the remote tag still points at the checked revision
+        shell: bash
+        run: *verify_tag
+
+      - name: Publish only if the exact smoke-tested assets are still in the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.stage-draft.outputs.release_id }}
+        run: |
+          release=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID")
+          jq -e --arg tag "$RELEASE_TAG" --arg commit "$VERIFIED_COMMIT" --argjson assets "$EXPECTED_ASSETS" '
+            .draft and .tag_name == $tag and .target_commitish == $commit
+            and all(.assets[]; .state == "uploaded")
+            and (.assets | length) == ($assets | length)
+            and (.assets | map({key: .name, value: .digest}) | from_entries) == $assets
+          ' <<< "$release" >/dev/null
+          draft=$(gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false --jq '.draft')
+          test "$draft" = false
+
+  public-smoke:
+    name: Install once from the public release without credentials
+    needs: [discover-matrix, publish]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: *checkout_revision
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install and load via the public download path
+        shell: bash
+        env:
+          RELEASE_TAG: v${{ needs.discover-matrix.outputs.extension_version }}
+        run: |
+          python3 scripts/release-smoke.py --duckdb-version 2.0.0 --platform linux_amd64 --release "$RELEASE_TAG"
