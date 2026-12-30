@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "zarrzuela-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "zarrzuela-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "zarrzuela-core",

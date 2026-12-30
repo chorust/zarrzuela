@@ -22,7 +22,7 @@ No source checkout, compiler, test data, or cloud credentials required:
 curl -fL -o install-zarrzuela.sh \
   https://raw.githubusercontent.com/chorust/zarrzuela/main/scripts/install.sh
 # Review the downloaded script before running it.
-bash install-zarrzuela.sh --release v0.1.0 --duckdb "$(command -v duckdb)" --prefix ./extensions
+bash install-zarrzuela.sh --release v0.1.1 --duckdb "$(command -v duckdb)" --prefix ./extensions
 
 duckdb -init /dev/null -unsigned -batch -bail -c "
   LOAD './extensions/zarrzuela.duckdb_extension';
